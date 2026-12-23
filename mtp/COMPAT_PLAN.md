@@ -141,6 +141,12 @@
   `connect` -> `help.getConfig` (19 dc_options) -> автоматическую миграцию
   DC 2 -> DC 1 -> `auth.sendCode` -> экспорт `SessionState` для DC 1.
   22 модуля проходят `dub test`.
+- [x] Минимальный испытательный коннект через SOCKS5 готов: `TG_BOT_TOKEN` (importBotAuthorization)
+  или телефон + код, `syncUpdates()` после входа, зашифрованное сохранение `SessionState`
+  в `integration.d` (`TG_STATE_KEY`/`TG_STATE_FILE`, права `0600`), восстановление без DH.
+  Живой прогон через Tor: первый запуск DC 2 -> миграция DC 1 -> sendCode -> сохранение
+  состояния; второй запуск восстановил состояние DC 1 и выполнил sendCode без handshake.
+  Fake TLS для `ee`+домен прокси не требуется по решению «только SOCKS5».
 
 ## Проверка
 

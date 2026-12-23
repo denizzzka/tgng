@@ -6,9 +6,9 @@
 module tgng.mtp.client;
 
 import tgng.mtp.api: ClientConfig, ExportedAuthorization, UpdatesState,
-	decodeUpdatesState, encodeAuthImportAuthorization, encodeHelpGetConfig,
-	encodeInitConnection, encodeInvokeWithLayer, encodeUpdatesGetState,
-	invokeWithLayerId, mtprotoLayer;
+	decodeUpdatesState, encodeAuthImportAuthorization, encodeAuthImportBotAuthorization,
+	encodeHelpGetConfig, encodeInitConnection, encodeInvokeWithLayer,
+	encodeUpdatesGetState, invokeWithLayerId, mtprotoLayer;
 import tgng.mtp.connection: ConnectionException, DcMigrationException, MtpConnection;
 import tgng.mtp.dcoptions: DcOption, parseConfig, selectDcOption;
 import tgng.mtp.dh: performHandshake;
@@ -149,6 +149,22 @@ final class MtpClient
 		return _conn.exportState(_activeDc, userId);
 	}
 
+	/// Logs in with a bot token via `auth.importBotAuthorization`.
+	ubyte[] importBotAuthorization(string botToken) @blocking
+	{
+		enforce!ClientException(connected, "MtpClient is not connected");
+		return invoke(encodeAuthImportBotAuthorization(_options.config.apiId,
+			botToken, _options.config.apiHash));
+	}
+
+	/// Initializes the update tracker with `updates.getState` (call after login).
+	void syncUpdates() @blocking
+	{
+		enforce!ClientException(connected, "MtpClient is not connected");
+		auto state = decodeUpdatesState(invoke(encodeUpdatesGetState()));
+		_tracker.reset(state);
+	}
+
 	/// Updates the current `pts`/`qts`/`seq` state in the tracker.
 	void resetUpdates(UpdatesState state) @safe
 	{
@@ -207,10 +223,18 @@ final class MtpClient
 			_conn.invoke(envelope(encodeAuthImportAuthorization(auth.id, auth.bytes)));
 	}
 
+	private static immutable string[string] fallbackDcHosts = [
+		"1": "149.154.175.53", "2": "149.154.167.51", "3": "149.154.175.100",
+		"4": "149.154.167.91", "5": "91.108.56.130",
+	];
+
 	private string _dcHost(int dcId) const @safe
 	{
 		auto opt = selectDcOption(_dcOptions, dcId);
-		return opt.id != 0 ? opt.ipAddress : "149.154.167.50";
+		if (opt.id != 0)
+			return opt.ipAddress;
+		import std.conv: to;
+		return fallbackDcHosts.get(dcId.to!string, "149.154.167.50");
 	}
 
 	private ushort _dcPort(int dcId) const @safe

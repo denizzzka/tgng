@@ -21,7 +21,9 @@ class SessionStateException: Exception
 
 private enum uint stateMagic = 0x53534754; // "TGSS"
 private enum uint stateVersion = 1;
-private enum size_t stateSize = 4 + 4 + 4 + 8 + 8 + 4 + 8 + 256 + 32;
+/// Size of the serialized state (magic, version, fields, auth key, SHA-256 tag).
+enum size_t serializedSessionStateSize = 4 + 4 + 4 + 8 + 8 + 4 + 8 + 256 + 32;
+private enum size_t stateSize = serializedSessionStateSize;
 
 /// Persistent state of one authorized DC session.
 struct SessionState

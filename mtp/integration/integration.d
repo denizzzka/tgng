@@ -1,16 +1,18 @@
-/// Live integration test of the MtpClient facade. Skipped without credentials.
+/// Live integration test of the MtpClient facade over SOCKS5. Skipped without credentials.
 module integration;
 
 import tgng.mtp.api: decodeAuthSentCode, encodeAuthSendCode, encodeAuthSignIn,
 	encodeUsersGetUsersSelf, decodeFirstUser;
 import tgng.mtp.client: ClientOptions, MtpClient;
-import tgng.mtp.state: SessionState;
+import tgng.mtp.crypto: AesCtr, hmacSha256, randomBytes, sha256;
+import tgng.mtp.state: SessionState, serializedSessionStateSize;
 
-import std.conv: to;
-import std.file: exists, readText;
+import core.sys.posix.sys.stat: chmod;
+import std.conv: octal, to;
+import std.file: exists, read, readText, write;
 import std.process: environment;
 import std.stdio: readln, stderr, stdout, writeln;
-import std.string: indexOf, lastIndexOf, splitLines, strip;
+import std.string: indexOf, lastIndexOf, splitLines, strip, toStringz;
 
 void main()
 {
@@ -26,9 +28,11 @@ void main()
     auto apiId = environment.get("TG_API_ID");
     auto apiHash = environment.get("TG_API_HASH");
     auto phone = environment.get("TG_PHONE");
-    if (apiId.length == 0 || apiHash.length == 0 || phone.length == 0)
+    auto botToken = environment.get("TG_BOT_TOKEN");
+    if (apiId.length == 0 || apiHash.length == 0
+        || (phone.length == 0 && botToken.length == 0))
     {
-        stderr.writeln("integration test skipped: TG_API_ID, TG_API_HASH or TG_PHONE is empty");
+        stderr.writeln("integration test skipped: credentials are empty");
         return;
     }
 
@@ -41,33 +45,40 @@ void main()
     opts.config.systemLangCode = environment.get("TG_SYSTEM_LANG_CODE", "en");
     opts.config.langPack = environment.get("TG_LANG_PACK", "");
     opts.config.langCode = environment.get("TG_LANG_CODE", "en");
-    opts.socksHost = environment.get("TG_PROXY_HOST");
-    opts.socksPort = opts.socksHost.length > 0 ? environment.get("TG_PROXY_PORT", "9050").to!ushort : 0;
-    opts.mtproxyUrl = environment.get("TG_MTPROXY_URL");
-    if (opts.mtproxyUrl.length == 0)
+    auto proxy = environment.get("TG_PROXY");
+    if (proxy.length > 0)
     {
-        auto proxy = environment.get("TG_PROXY");
-        if (proxy.indexOf("proxy?") >= 0)
-            opts.mtproxyUrl = proxy;
-        else if (proxy.length > 0)
+        auto colon = proxy.lastIndexOf(':');
+        if (colon > 0)
         {
-            auto colon = proxy.lastIndexOf(':');
-            if (colon > 0)
-            {
-                opts.socksHost = proxy[0 .. colon];
-                opts.socksPort = proxy[colon + 1 .. $].to!ushort;
-            }
+            opts.socksHost = proxy[0 .. colon];
+            opts.socksPort = proxy[colon + 1 .. $].to!ushort;
         }
     }
-    if (opts.mtproxyUrl.length > 0 && opts.socksHost.length == 0)
+
+    auto stateKey = environment.get("TG_STATE_KEY");
+    auto stateFile = environment.get("TG_STATE_FILE",
+        "/var/tmp/opencode/tgng-state.bin");
+    if (stateKey.length > 0 && exists(stateFile))
     {
-        opts.socksHost = "127.0.0.1";
-        opts.socksPort = 9050;
+        opts.state = loadState(stateFile, stateKey);
+        opts.hasState = true;
+        writeln("resumed session state for DC ", opts.state.dcId);
     }
 
     auto client = new MtpClient(opts);
     client.connect();
     writeln("connected to DC ", client.activeDc);
+
+    if (botToken.length > 0)
+    {
+        client.importBotAuthorization(botToken);
+        client.syncUpdates();
+        auto me = decodeFirstUser(client.invoke(encodeUsersGetUsersSelf()));
+        saveState(stateFile, stateKey, client.exportState(me.id));
+        writeln("signed in as bot @", me.username, " on DC ", client.activeDc);
+        return;
+    }
 
     auto code = environment.get("TG_CODE");
     auto sent = client.invoke(encodeAuthSendCode(phone, opts.config.apiId, opts.config.apiHash));
@@ -84,15 +95,57 @@ void main()
     }
     if (code.length == 0)
     {
-        auto state = SessionState.deserialize(client.exportState().serialize());
-        writeln("no code given, stopping after sendCode (state for DC ", state.dcId, ")");
+        saveState(stateFile, stateKey, client.exportState());
+        writeln("no code given, stopping after sendCode (state for DC ",
+            client.activeDc, ")");
         return;
     }
 
     client.invoke(encodeAuthSignIn(phone, sentCode.phoneCodeHash, code));
+    client.syncUpdates();
     auto me = decodeFirstUser(client.invoke(encodeUsersGetUsersSelf()));
-    auto state = SessionState.deserialize(client.exportState(me.id).serialize());
-    writeln("signed in as ", me.username, " (id ", me.id, "), state DC ", state.dcId);
+    saveState(stateFile, stateKey, client.exportState(me.id));
+    writeln("signed in as ", me.username, " (id ", me.id, ") on DC ", client.activeDc);
+}
+
+private void saveState(string path, string keyText, const(SessionState) state)
+{
+    if (keyText.length == 0)
+        return;
+    auto key = sha256(cast(const(ubyte)[]) keyText);
+    ubyte[16] nonce = void;
+    randomBytes(nonce[]);
+    auto plain = state.serialize();
+    auto cipher = plain.dup;
+    AesCtr ctr;
+    ctr.init(key[], nonce[]);
+    ctr.apply(cipher);
+    auto tag = hmacSha256(key[], nonce[] ~ cipher);
+
+    auto file = new ubyte[16 + cipher.length + tag.length];
+    file[0 .. 16] = nonce[];
+    file[16 .. 16 + cipher.length] = cipher;
+    file[16 + cipher.length .. $] = tag[];
+    write(path, file);
+    chmod(toStringz(path), octal!"600");
+}
+
+private SessionState loadState(string path, string keyText)
+{
+    auto file = cast(const(ubyte)[]) read(path);
+    const expectedSize = 16 + serializedSessionStateSize + 32;
+    if (file.length != expectedSize)
+        throw new Exception("invalid state file size");
+    auto key = sha256(cast(const(ubyte)[]) keyText);
+    auto tag = hmacSha256(key[], file[0 .. $ - 32]);
+    if (tag[] != file[$ - 32 .. $])
+        throw new Exception("state file integrity check failed");
+    ubyte[16] nonce = file[0 .. 16];
+    auto cipher = file[16 .. $ - 32].dup;
+    AesCtr ctr;
+    ctr.init(key[], nonce[]);
+    ctr.apply(cipher);
+    return SessionState.deserialize(cipher);
 }
 
 /// Reads KEY=VALUE lines, leaving already set variables untouched.
