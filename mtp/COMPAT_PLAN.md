@@ -73,23 +73,29 @@
 
 ## Этап 3. Транспорт и прокси (приоритет 2)
 
-- [ ] `obfuscated.d`: режим секрета для MTProto proxy (`0xeeeeeeee + crc32(secret)`,
-  ключ `SHA256(secret + ...)`, `AesCtr` на перевёрнутом заголовке, `dcId` в заголовке).
-  Использовать существующие `_reverseHeader` и `AesCtr`.
-- [ ] Разобрать форматы секретов из `/home/denizzz/telegram_proxy_working.txt`:
-  один декодируется как `ee` + 16 байт + домен (`www.google.com`), другой имеет префикс `dd`;
-  сверить с эталоном, какие префиксы он поддерживает, и покрыть оба тестами.
-- [ ] `framing.d`: padded intermediate (`0xdddddddd`), при необходимости исправить
-  `full` (сейчас читает seqno, но не пишет его, `framing.d:209-218, 235-237`).
-- [ ] `integration.d`: парсер `t.me/proxy?server=...&port=...&secret=...` вместо `splitProxy`
-  (сейчас только `host:port`).
-- [ ] DC-обнаружение: парсер `Config`/`dcOption` из `help.getConfig`, `help.configSimple`,
-  обработка `updateDcOptions`, IPv6, при необходимости DoH `.tdesktop-endpoints`.
-  Сейчас хосты захардкожены в `integration.d:22-31`.
-- [ ] Не входит в первую версию: `HttpConnection`, TLS, Web/WSS-прокси
+- [x] `obfuscated.d`: режим секрета по спецификации obfuscated2 и `connection_tcp.cpp`
+  эталона: `SHA256(init[8..40] ~ secret)` / `SHA256(reversed[8..40] ~ secret)`,
+  `AesCtr` с IV из `init[40..56]` / `reversed[40..56]`, маркер `0xdddddddd` и `dcId`
+  в зашифрованных байтах 56..64 заголовка. Старый режим без секрета сохранён.
+- [x] Форматы секретов сверены с `mtproto_proxy_data.cpp` и `connection_tcp.cpp` 7.0.5:
+  16 байт, `dd` + 16 байт, `ee` + 16 байт + опциональный домен, в hex или base64url.
+  `proxy.d` декодирует все три формата в 16-байтный ключ; для `ee` + домен
+  требуется fake TLS (отложено решением «TCP + SOCKS5 + MTProxy secret»),
+  для `dd` и 16-байтного секрета достаточно padded intermediate.
+- [x] `framing.d`: `FramingKind.paddedIntermediate` (`0xdddddddd`), сброс 0..15 байт
+  транспортного паддинга при чтении.
+- [x] `proxy.d` + `integration.d`: парсер `t.me/proxy?server=...&port=...&secret=...`,
+  `TG_MTPROXY_URL`, опциональный SOCKS5-туннель, `ClientConfig.proxy` в `initConnection`.
+- [x] DC-обнаружение: `dcoptions.d` парсит `config#cc1a241e`, `updateDcOptions`,
+  `help.configSimple` (IPv4/IPv6, media/cdn/tcpo), `selectDcOption` выбирает endpoint;
+  `integration.d` использует найденные хосты при миграции. DoH `.tdesktop-endpoints`
+  не потребовался для старта (первый коннект по захардкоженному хосту).
+- [x] Не входит в первую версию: `HttpConnection`, fake TLS, Web/WSS-прокси
   (`MTP::WebProxy::Frame` + подтверждение через WebView в эталоне).
-- [ ] Тесты: round-trip obfuscated2 с секретом на фейковом сервере, парсер ссылок прокси,
-  разбор `Config`/`dcOption` на фикстуре ответа.
+- [x] Тесты: 20 модулей проходят; живой прогон `integration` через Tor проверил
+  `help.getConfig` (19 dc_options), миграцию на найденный хост DC 1 и `auth.sendCode`.
+  Живой прогон через `ee`+домен прокси из `telegram_proxy_working.txt` требует fake TLS;
+  `dd`-прокси из списка были недоступны через Tor.
 
 ## Этап 4. Ключи и состояние сессии (приоритет 3)
 

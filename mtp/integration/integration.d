@@ -7,11 +7,12 @@ import tgng.mtp.framing: FramingKind;
 import tgng.mtp.dh: performHandshake;
 import tgng.mtp.rsa: RsaPublicKey, mainPem;
 import tgng.mtp.connection: MtpConnection;
+import tgng.mtp.dcoptions: DcOption, parseConfig, selectDcOption;
 import tgng.mtp.proxy: MtproxyLink, parseMtproxyLink;
 import tgng.mtp.rpc: RpcError, migrationDc;
 import tgng.mtp.api: ClientConfig, ClientProxy, decodeAuthSentCode, decodeFirstUser, encodeAuthSendCode,
-    encodeAuthSignIn, encodeInitConnection, encodeInvokeWithLayer, encodeUsersGetUsersSelf,
-    mtprotoLayer;
+    encodeAuthSignIn, encodeHelpGetConfig, encodeInitConnection, encodeInvokeWithLayer,
+    encodeUsersGetUsersSelf, mtprotoLayer;
 
 import core.time: seconds;
 import std.conv: to;
@@ -66,8 +67,22 @@ void main()
         mtproxy = parseMtproxyLink(creds.mtproxyUrl);
     auto code = environment.get("TG_CODE");
 
+    ClientConfig cfg;
+    cfg.apiId = creds.apiId;
+    cfg.apiHash = creds.apiHash;
+    cfg.deviceModel = environment.get("TG_DEVICE_MODEL", "desktop");
+    cfg.systemVersion = environment.get("TG_SYSTEM_VERSION", "linux");
+    cfg.appVersion = environment.get("TG_APP_VERSION", "1.0");
+    cfg.systemLangCode = environment.get("TG_SYSTEM_LANG_CODE", "en");
+    cfg.langPack = environment.get("TG_LANG_PACK", "");
+    cfg.langCode = environment.get("TG_LANG_CODE", "en");
+    if (mtproxy.host.length > 0)
+        cfg.proxy = ClientProxy(mtproxy.host, mtproxy.port);
+
     int dcId = defaultDcId;
     string host = defaultDcHost;
+    ushort port = 443;
+    DcOption[] dcOptions;
 
     foreach (attempt; 0 .. 3)
     {
@@ -75,18 +90,12 @@ void main()
         {
             auto conn = mtproxy.host.length > 0
                 ? connectMtproxy(mtproxy, dcId, proxy)
-                : connect(dcId, host, proxy);
-            ClientConfig cfg;
-            cfg.apiId = creds.apiId;
-            cfg.apiHash = creds.apiHash;
-            cfg.deviceModel = environment.get("TG_DEVICE_MODEL", "desktop");
-            cfg.systemVersion = environment.get("TG_SYSTEM_VERSION", "linux");
-            cfg.appVersion = environment.get("TG_APP_VERSION", "1.0");
-            cfg.systemLangCode = environment.get("TG_SYSTEM_LANG_CODE", "en");
-            cfg.langPack = environment.get("TG_LANG_PACK", "");
-            cfg.langCode = environment.get("TG_LANG_CODE", "en");
-            if (mtproxy.host.length > 0)
-                cfg.proxy = ClientProxy(mtproxy.host, mtproxy.port);
+                : connect(dcId, host, port, proxy);
+            auto configBody = conn.invoke(encodeInvokeWithLayer(mtprotoLayer,
+                encodeInitConnection(cfg, encodeHelpGetConfig())));
+            auto info = parseConfig(configBody);
+            dcOptions = info.dcOptions;
+            writeln("config: this_dc ", info.thisDc, ", dc_options ", dcOptions.length);
             auto sent = conn.invoke(encodeInvokeWithLayer(mtprotoLayer,
                 encodeInitConnection(cfg,
                     encodeAuthSendCode(creds.phone, creds.apiId, creds.apiHash))));
@@ -120,8 +129,10 @@ void main()
                 return;
             }
             dcId = target;
-            host = dcHosts.get(target.to!string, defaultDcHost);
-            writeln("migrating to DC ", target);
+            auto opt = selectDcOption(dcOptions, target);
+            host = opt.id != 0 ? opt.ipAddress : dcHosts.get(target.to!string, defaultDcHost);
+            port = opt.id != 0 ? opt.port : cast(ushort) 443;
+            writeln("migrating to DC ", target, " (", host, ":", port, ")");
         }
         catch (Exception e)
         {
@@ -192,9 +203,9 @@ private Proxy splitProxy(string value)
     return proxy;
 }
 
-private MtpConnection connect(int dcId, string host, Proxy proxy)
+private MtpConnection connect(int dcId, string host, ushort port, Proxy proxy)
 {
-    auto framed = connectMtproto(host, 443, proxy.host, proxy.port, null, null,
+    auto framed = connectMtproto(host, port, proxy.host, proxy.port, null, null,
         ObfuscatedTransport.intermediate, FramingKind.intermediate, cast(short) dcId, 20.seconds);
     return finishConnect(new HandshakeTransport(framed), dcId);
 }
