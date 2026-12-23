@@ -22,6 +22,8 @@ enum FramingKind
 	intermediate,
 	/// Length is 4 bytes little-endian, includes the prefix and seqno.
 	full,
+	/// Padded intermediate (`0xdddddddd`): 4-byte body length plus random padding.
+	paddedIntermediate,
 }
 
 /// Raised when the server sends a transport-level error such as -404.
@@ -154,13 +156,19 @@ final class FramedStream: ConnectionStream
 		}
 
 		// A four-byte payload is a transport error: -404 and friends.
-		if (_kind == FramingKind.intermediate && buf.length == 4)
+		if ((_kind == FramingKind.intermediate
+			|| _kind == FramingKind.paddedIntermediate) && buf.length == 4)
 		{
 			immutable code = cast(int) (cast(uint) buf[0] | cast(uint) buf[1] << 8
 				| cast(uint) buf[2] << 16 | cast(uint) buf[3] << 24);
 			if (code < 0)
 				throw new TransportError(code);
 		}
+
+		// Padded intermediate appends 0..15 random bytes after the encrypted
+		// message, whose length is always a multiple of 16.
+		if (_kind == FramingKind.paddedIntermediate)
+			buf = buf[0 .. head.payloadLength & ~cast(size_t) 15];
 
 		_pending = buf;
 		_pendingOffset = 0;
@@ -216,6 +224,18 @@ final class FramedStream: ConnectionStream
 				_inner.read(seq[]);
 				head.payloadLength = v - 8;
 				return head;
+			case FramingKind.paddedIntermediate:
+				ubyte[4] raw;
+				_inner.read(raw[]);
+				auto v = littleEndianToNative!uint(raw);
+				if (v & 0x8000_0000)
+				{
+					head.isQuickAck = true;
+					head.quickAck = raw;
+					return head;
+				}
+				head.payloadLength = v;
+				return head;
 		}
 	}
 
@@ -234,6 +254,8 @@ final class FramedStream: ConnectionStream
 				return nativeToLittleEndian(cast(uint) len)[0 .. 4].dup;
 			case FramingKind.full:
 				return nativeToLittleEndian(cast(uint)(len + 8))[0 .. 4].dup;
+			case FramingKind.paddedIntermediate:
+				return nativeToLittleEndian(cast(uint) len)[0 .. 4].dup;
 		}
 	}
 }
@@ -248,6 +270,27 @@ FramedStream frameAbridged(ConnectionStream inner)
 FramedStream frameIntermediate(ConnectionStream inner)
 {
 	return new FramedStream(inner, FramingKind.intermediate);
+}
+
+/// Wraps a stream with padded intermediate framing.
+FramedStream framePaddedIntermediate(ConnectionStream inner)
+{
+	return new FramedStream(inner, FramingKind.paddedIntermediate);
+}
+
+@safe unittest // padded intermediate strips trailing random padding
+{
+	auto payload = new ubyte[32];
+	foreach (i; 0 .. 32)
+		payload[i] = cast(ubyte) i;
+	auto wire = new ubyte[4 + 32 + 12];
+	wire[0 .. 4] = nativeToLittleEndian(cast(uint) (32 + 12))[];
+	wire[4 .. 36] = payload[];
+	auto source = new BufferStream(wire);
+	ubyte[] got = new ubyte[32];
+	enforce(framePaddedIntermediate(source).read(got, IOMode.all) == 32,
+		"padded frame length");
+	enforce(got == payload, "trailing padding is stripped");
 }
 
 @safe unittest // abridged round-trip, short and escaped lengths

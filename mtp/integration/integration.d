@@ -7,8 +7,9 @@ import tgng.mtp.framing: FramingKind;
 import tgng.mtp.dh: performHandshake;
 import tgng.mtp.rsa: RsaPublicKey, mainPem;
 import tgng.mtp.connection: MtpConnection;
+import tgng.mtp.proxy: MtproxyLink, parseMtproxyLink;
 import tgng.mtp.rpc: RpcError, migrationDc;
-import tgng.mtp.api: ClientConfig, decodeAuthSentCode, decodeFirstUser, encodeAuthSendCode,
+import tgng.mtp.api: ClientConfig, ClientProxy, decodeAuthSentCode, decodeFirstUser, encodeAuthSendCode,
     encodeAuthSignIn, encodeInitConnection, encodeInvokeWithLayer, encodeUsersGetUsersSelf,
     mtprotoLayer;
 
@@ -37,6 +38,7 @@ private struct Credentials
     string apiHash;
     string phone;
     string proxy;
+    string mtproxyUrl;
 }
 
 void main()
@@ -59,6 +61,9 @@ void main()
     }
 
     auto proxy = splitProxy(creds.proxy);
+    MtproxyLink mtproxy;
+    if (creds.mtproxyUrl.length > 0)
+        mtproxy = parseMtproxyLink(creds.mtproxyUrl);
     auto code = environment.get("TG_CODE");
 
     int dcId = defaultDcId;
@@ -68,7 +73,9 @@ void main()
     {
         try
         {
-            auto conn = connect(dcId, host, proxy);
+            auto conn = mtproxy.host.length > 0
+                ? connectMtproxy(mtproxy, dcId, proxy)
+                : connect(dcId, host, proxy);
             ClientConfig cfg;
             cfg.apiId = creds.apiId;
             cfg.apiHash = creds.apiHash;
@@ -78,6 +85,8 @@ void main()
             cfg.systemLangCode = environment.get("TG_SYSTEM_LANG_CODE", "en");
             cfg.langPack = environment.get("TG_LANG_PACK", "");
             cfg.langCode = environment.get("TG_LANG_CODE", "en");
+            if (mtproxy.host.length > 0)
+                cfg.proxy = ClientProxy(mtproxy.host, mtproxy.port);
             auto sent = conn.invoke(encodeInvokeWithLayer(mtprotoLayer,
                 encodeInitConnection(cfg,
                     encodeAuthSendCode(creds.phone, creds.apiId, creds.apiHash))));
@@ -154,6 +163,12 @@ private Credentials readCredentials()
     creds.apiHash = environment.get("TG_API_HASH");
     creds.phone = environment.get("TG_PHONE");
     creds.proxy = environment.get("TG_PROXY");
+    creds.mtproxyUrl = environment.get("TG_MTPROXY_URL");
+    if (creds.mtproxyUrl.length == 0 && creds.proxy.indexOf("proxy?") >= 0)
+    {
+        creds.mtproxyUrl = creds.proxy;
+        creds.proxy = "";
+    }
     return creds;
 }
 
@@ -181,7 +196,20 @@ private MtpConnection connect(int dcId, string host, Proxy proxy)
 {
     auto framed = connectMtproto(host, 443, proxy.host, proxy.port, null, null,
         ObfuscatedTransport.intermediate, FramingKind.intermediate, cast(short) dcId, 20.seconds);
-    auto transport = new HandshakeTransport(framed);
+    return finishConnect(new HandshakeTransport(framed), dcId);
+}
+
+private MtpConnection connectMtproxy(const ref MtproxyLink link, int dcId, Proxy socks)
+{
+    auto framed = connectMtproto(link.host, link.port, socks.host, socks.port, null, null,
+        link.padded ? ObfuscatedTransport.paddedIntermediate : ObfuscatedTransport.abridged,
+        link.padded ? FramingKind.paddedIntermediate : FramingKind.abridged,
+        cast(short) dcId, 20.seconds, 30.seconds, link.secret[]);
+    return finishConnect(new HandshakeTransport(framed), dcId);
+}
+
+private MtpConnection finishConnect(HandshakeTransport transport, int dcId)
+{
     auto key = RsaPublicKey.fromPem(mainPem);
     auto result = performHandshake(transport, key, dcId);
     return new MtpConnection(transport, result.authKey, cast(long) result.authKeyId,

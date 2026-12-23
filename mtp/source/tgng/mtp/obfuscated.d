@@ -7,7 +7,7 @@ module tgng.mtp.obfuscated;
 
 import vibe.core.stream: ConnectionStream, IOMode, blocking;
 
-import tgng.mtp.crypto: AesCtr, randomBytes;
+import tgng.mtp.crypto: AesCtr, randomBytes, sha256;
 
 import core.time: Duration;
 import std.bitmanip: nativeToLittleEndian;
@@ -28,6 +28,8 @@ enum ObfuscatedTransport
 	abridged,
 	intermediate,
 	full,
+	/// Padded intermediate (`0xdddddddd`), used by MTProto proxy secrets.
+	paddedIntermediate,
 }
 
 /// Stream wrapper that applies the obfuscated2 layer.
@@ -44,10 +46,27 @@ final class ObfuscatedStream: ConnectionStream
 		AesCtr _dec;
 		ubyte[] _pending;
 		size_t _pendingOffset;
+		ubyte[16] _secret;
+		bool _hasSecret;
 	}
 
 	/// Wraps `inner` and performs the obfuscated2 handshake.
 	this(ConnectionStream inner, ObfuscatedTransport transport = ObfuscatedTransport.abridged, short dcId = 0)
+	{
+		_start(inner, transport, dcId);
+	}
+
+	/// Wraps `inner` for an MTProto proxy with a 16-byte secret.
+	this(ConnectionStream inner, const(ubyte)[] secret,
+		ObfuscatedTransport transport = ObfuscatedTransport.paddedIntermediate, short dcId = 0) @safe
+	{
+		enforce(secret.length == 16, "MTProxy secret must be 16 bytes");
+		_secret[] = secret[];
+		_hasSecret = true;
+		_start(inner, transport, dcId);
+	}
+
+	private void _start(ConnectionStream inner, ObfuscatedTransport transport, short dcId) @safe
 	{
 		ubyte[HeaderSize] header;
 		_makeHeader(header, transport, dcId);
@@ -59,20 +78,29 @@ final class ObfuscatedStream: ConnectionStream
 
 	/// Sets up both keystreams and returns the wire header: plain bytes 0..56,
 	/// encrypted bytes 56..64 (the transport marker is hidden this way).
-	private ubyte[] _configure(ConnectionStream inner, const ref ubyte[HeaderSize] localHeader)
+	private ubyte[] _configure(ConnectionStream inner, const ref ubyte[HeaderSize] localHeader) @safe
 	{
 		_inner = inner;
 		_pending = null;
 		_pendingOffset = 0;
 
-		auto encKey = localHeader[KeyOffset .. KeyOffset + KeySize].idup;
-		auto encIv = localHeader[IvOffset .. IvOffset + IvSize].idup;
-		_enc.init(encKey, encIv);
+		auto source = localHeader[8 .. 56];
+		ubyte[32] encKey;
+		if (_hasSecret)
+			encKey = sha256(localHeader[KeyOffset .. KeyOffset + KeySize] ~ _secret[]);
+		else
+			encKey[] = source[0 .. KeySize];
+		_enc.init(encKey[], localHeader[IvOffset .. IvOffset + IvSize]);
 
 		// The peer decrypts with the reversed header, so we do the same.
 		auto rev = _reverseHeader(localHeader);
-		_dec.init(rev[KeyOffset .. KeyOffset + KeySize].idup,
-			rev[IvOffset .. IvOffset + IvSize].idup);
+		auto revSource = rev[8 .. 56];
+		ubyte[32] decKey;
+		if (_hasSecret)
+			decKey = sha256(revSource[0 .. KeySize] ~ _secret[]);
+		else
+			decKey[] = revSource[0 .. KeySize];
+		_dec.init(decKey[], rev[IvOffset .. IvOffset + IvSize]);
 
 		auto wire = localHeader[].dup;
 		_enc.apply(wire);
@@ -169,6 +197,9 @@ final class ObfuscatedStream: ConnectionStream
 				foreach (i; 0 .. 8)
 					header[TransportOffset + i] = 0xee;
 				break;
+			case ObfuscatedTransport.paddedIntermediate:
+				header[TransportOffset .. TransportOffset + 4] = 0xdd;
+				break;
 		}
 
 		if (dcId != 0)
@@ -205,8 +236,52 @@ final class ObfuscatedStream: ConnectionStream
 				enforce(header[TransportOffset .. TransportOffset + 8] == [0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee],
 					"full marker");
 				break;
+			case ObfuscatedTransport.paddedIntermediate:
+				enforce(header[TransportOffset .. TransportOffset + 4] == [0xdd, 0xdd, 0xdd, 0xdd],
+					"padded intermediate marker");
+				break;
 		}
 	}
+}
+
+@safe unittest // secret mode hides the 0xdddddddd marker and derives keys from the secret
+{
+	import tgng.mtp.crypto: AesCtr, sha256;
+
+	ubyte[16] secret;
+	foreach (i; 0 .. 16)
+		secret[i] = cast(ubyte) (i + 1);
+	auto sink = new LoopbackStream();
+	auto stream = new ObfuscatedStream(sink, secret[], ObfuscatedTransport.paddedIntermediate, 2);
+	scope(exit) stream.close();
+
+	auto wire = sink.output;
+	enforce(wire.length == 64, "64-byte header");
+	enforce(wire[0] != 0xef, "first byte is not the abridged marker");
+	enforce(wire[56 .. 60] != [0xdd, 0xdd, 0xdd, 0xdd], "transport marker is hidden");
+
+	// The proxy decrypts the hidden marker with the key derived from the
+	// plaintext part of the header plus the secret.
+	auto key = sha256(wire[8 .. 40] ~ secret[]);
+	auto iv = wire[40 .. 56].idup;
+	AesCtr dec;
+	dec.init(key[], iv);
+	auto skip = new ubyte[TransportOffset];
+	dec.apply(skip);
+	auto tail = wire[56 .. 64].dup;
+	dec.apply(tail);
+	enforce(tail[0 .. 4] == [0xdd, 0xdd, 0xdd, 0xdd], "padded intermediate marker");
+	enforce(tail[4 .. 6] == [2, 0], "dc id");
+
+	// Subsequent payload bytes continue the same CTR keystream from offset 64.
+	auto payload = new ubyte[32];
+	foreach (i; 0 .. 32)
+		payload[i] = cast(ubyte) (i + 1);
+	auto copy = payload.dup;
+	stream.write(copy, IOMode.all);
+	auto sent = sink.output[64 .. $].dup;
+	dec.apply(sent);
+	enforce(sent == payload, "payload uses the spec CTR keystream");
 }
 
 @safe unittest // _makeHeader rejects headers that could be mistaken for a frame prefix

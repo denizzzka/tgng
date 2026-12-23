@@ -105,7 +105,8 @@ FramedStream connectMtproto(string host, ushort port,
 	FramingKind kind = FramingKind.abridged,
 	short dcId = 0,
 	Duration timeout = Duration.max,
-	Duration readTimeout = Duration.max) @blocking
+	Duration readTimeout = Duration.max,
+	const(ubyte)[] secret = null) @blocking
 {
 	ConnectionStream s;
 
@@ -124,7 +125,10 @@ FramedStream connectMtproto(string host, ushort port,
 		s = new StreamAdapter!(typeof(tcp))(tcp);
 	}
 
-	s = new ObfuscatedStream(s, obf, dcId);
+	if (secret.length > 0)
+		s = new ObfuscatedStream(s, secret, obf, dcId);
+	else
+		s = new ObfuscatedStream(s, obf, dcId);
 	return new FramedStream(s, kind);
 }
 
@@ -136,10 +140,11 @@ HandshakeTransport handshakeTransport(string host, ushort port,
 	FramingKind kind = FramingKind.intermediate,
 	short dcId = 0,
 	Duration timeout = Duration.max,
-	Duration readTimeout = Duration.max) @blocking
+	Duration readTimeout = Duration.max,
+	const(ubyte)[] secret = null) @blocking
 {
 	return new HandshakeTransport(connectMtproto(host, port, socksHost, socksPort,
-		socksUser, socksPass, obf, kind, dcId, timeout, readTimeout));
+		socksUser, socksPass, obf, kind, dcId, timeout, readTimeout, secret));
 }
 
 @safe unittest // handshake transport wraps framed messages over in-memory wire
