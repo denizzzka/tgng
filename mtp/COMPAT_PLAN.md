@@ -1,0 +1,145 @@
+# План: совместимость `tgng:mtp` с официальным Telegram Desktop
+
+## Цель и границы
+
+Замена сетевой библиотеки Telegram на свою (`tgng:mtp`) для использования в собственном клиенте.
+Цель - не клон GUI, а сетевой слой, который ведёт себя как официальный клиент на уровне MTProto:
+тот же layer, тот же формат `initConnection`, поддержка рабочих MTProto-прокси, корректная
+долгоживущая сессия, сохранение ключей и машина состояний обновлений.
+
+Входит в план: транспорт, handshake, крипта, сессионный/служебный слой, API-слой, updates,
+публичный интерфейс для приложения.
+Не входит: Qt/GUI, звонки (tgcalls/WebRTC), медиастриминг, стикеры/эмодзи/TON Connect.
+
+Работы ведутся внутри `mtp/` по правилам `mtp/AGENTS.md`: ничего не менять снаружи `mtp/`,
+не коммитить реальные `api_id`/`api_hash`, номера и ключи сессий.
+
+## Эталон и снятые факты
+
+Эталон: `/home/denizzz/Telegram/Telegram` (ELF, stripped, но сохранены C++ typeinfo и пути исходников),
+версия из `/home/denizzz/.TelegramDesktop/log.txt`: `Launched version: 7005004` (7.0.5).
+
+- API layer **237** (`0xed`): `movl $0xed` перед `0xda9b0d0d` (`invokeWithLayer`) по `0x48f1f0d`, `0x48f3b67`.
+- Публичные desktop-креды: `api_id` 2040, `api_hash` `b18441a1ff607e10a989891a5462e627` (`.rodata` `0xe0f9380`).
+- Модули эталона: `/usr/src/tdesktop/Telegram/SourceFiles/mtproto/*.cpp` (33 файла: `session_private.cpp`,
+  `connection_tcp.cpp`, `connection_http.cpp`, `connection_resolving.cpp`, `mtproto_dc_options.cpp`,
+  `mtproto_proxy_data.cpp`, `details/mtproto_bound_key_creator.cpp`, `details/mtproto_dc_key_binder.cpp`,
+  `details/mtproto_domain_resolver.cpp`, `details/mtproto_rsa_public_key.cpp`, `web_proxy/*` и др.).
+- Транспортные версии: `MTP::details::TcpConnection::Protocol::Version0`, `Version1`, `VersionD`
+  (abridged `0xef`, intermediate `0xeeeeeeee`, padded intermediate `0xdddddddd`).
+- Прокси: `MTP::ProxyData::Type` (`None`, `Socks5`, `Mtproto`, `Web`), `MTP::WebProxy::Frame`,
+  `TlsSocket`, `HttpConnection`, `DomainResolver`, `SpecialConfigRequest`, `Dcenter`.
+- DC-обнаружение: DoH через `dns.google.com` и `mozilla.cloudflare-dns.com`, записи
+  `.tdesktop-endpoints` формата `dcId host port [tcpo_only] [media_only]`, IPv6.
+- Ключи: в логе `MTP Info: read keys, current: 5, to destroy: 0`, файл `tdata/key_datas`;
+  есть временные ключи, `destroy_auth_key`, CDN-ключи, `MTPDinputClientProxy`, `MTPDhelp_configSimple`.
+- Сессия: `MTP::Instance`, `Session`, `SessionPrivate`, `Sender`, `ConcurrentSender`, `DedicatedLoader`,
+  `MSG_WAIT_*`, `ping_delay_disconnect`, `Removing old container with resending`.
+
+Текущее состояние `tgng:mtp` зафиксировано в `PLAN.md` и `source/tgng/mtp/*.d`.
+
+## Этап 1. Корректность долгоживущей сессии (приоритет 1)
+
+Без этого поддержка прокси и layer не даёт надёжной работы.
+
+- [x] Подключить `RpcQueue.takeAcks()` (`rpc.d:265-273`) в `MtpConnection._flush`:
+  `msgs_ack` как non-content-related сообщение (`seq_no = 2n`) в контейнере со следующим
+  запросом. Входящий `msgs_ack` разбирается в `dispatch.d`.
+- [x] Починить `bad_msg_notification`: `applyBadMsg` (`rpc.d`) помечает запрос на resend
+  вместо удаления из `pending`, дублей не возникает.
+- [x] Вызывать `dueResends` (`rpc.d`), подключить `IncomingFilter` (`rpc.d`)
+  и `dispatch.d` к живому приёму; `dispatch` принимает `ref RpcQueue`, `serverTime`
+  берётся из `msg_id` без лишнего деления на 1000.
+- [x] Добавить `ping_delay_disconnect`, `readTimeout` и `operationTimeout`,
+  `TimedTransport.waitForData`, `reconnect(DhTransport)` с немедленным resend.
+  Per-write timeout в vibe-core отсутствует, запись ограничена общим deadline операции.
+- [x] Заменить один синхронный `invoke()` на `send` + `pump`/`waitFor` с очередью
+  ответов и `takeUpdates()`; keepalive не блокирует чтение дольше своего интервала.
+- [x] Тесты: acks уходят после входящего сообщения; `bad_msg` не создаёт дублей;
+  resend сохраняет исходный `msg_id`; filter отсекает старые/дубликаты;
+  pong/ping, updates и reconnect покрыты юнит-тестами (`dub test`: 18 модулей).
+
+## Этап 2. Идентичность клиента и layer (приоритет 1)
+
+- [ ] `api.d:16`: `mtprotoLayer = 230` -> `237`, сверить с `tlgen/scheme/telegram_api.tl`
+  и при необходимости обновить сгенерированные `client-api` и `source/tgng/mtp/schema.d`.
+- [ ] `encodeInitConnection` (`api.d:85-97`): поддержать флаги `InputClientProxy`
+  (`inputClientProxy#75588b3f`) и `params:JSONValue`, передавать адрес/порт прокси.
+- [ ] Вынести `api_id`/`api_hash`, `device_model`, `system_version`, `app_version`, `lang_pack`,
+  `lang_code` в конфигурацию приложения; значения эталона хранить только вне репозитория.
+- [ ] Тесты: байтовый каркас `invokeWithLayer(237, initConnection(flags, ..., proxy, query))`.
+
+## Этап 3. Транспорт и прокси (приоритет 2)
+
+- [ ] `obfuscated.d`: режим секрета для MTProto proxy (`0xeeeeeeee + crc32(secret)`,
+  ключ `SHA256(secret + ...)`, `AesCtr` на перевёрнутом заголовке, `dcId` в заголовке).
+  Использовать существующие `_reverseHeader` и `AesCtr`.
+- [ ] Разобрать форматы секретов из `/home/denizzz/telegram_proxy_working.txt`:
+  один декодируется как `ee` + 16 байт + домен (`www.google.com`), другой имеет префикс `dd`;
+  сверить с эталоном, какие префиксы он поддерживает, и покрыть оба тестами.
+- [ ] `framing.d`: padded intermediate (`0xdddddddd`), при необходимости исправить
+  `full` (сейчас читает seqno, но не пишет его, `framing.d:209-218, 235-237`).
+- [ ] `integration.d`: парсер `t.me/proxy?server=...&port=...&secret=...` вместо `splitProxy`
+  (сейчас только `host:port`).
+- [ ] DC-обнаружение: парсер `Config`/`dcOption` из `help.getConfig`, `help.configSimple`,
+  обработка `updateDcOptions`, IPv6, при необходимости DoH `.tdesktop-endpoints`.
+  Сейчас хосты захардкожены в `integration.d:22-31`.
+- [ ] Не входит в первую версию: `HttpConnection`, TLS, Web/WSS-прокси
+  (`MTP::WebProxy::Frame` + подтверждение через WebView в эталоне).
+- [ ] Тесты: round-trip obfuscated2 с секретом на фейковом сервере, парсер ссылок прокси,
+  разбор `Config`/`dcOption` на фикстуре ответа.
+
+## Этап 4. Ключи и состояние сессии (приоритет 3)
+
+- [ ] `SessionState` (`dcId`, `authKey`, `authKeyId`, `serverSalt`, `timeOffset`, `userId`,
+  версия формата) с `serialize`/`deserialize` и контролем целостности, без файлового I/O
+  в библиотеке (корневой `PLAN.md` §6). Клиент сам шифрует сериализованные байты,
+  записывает под своим путём с правами `0600` и передаёт путь снаружи.
+- [ ] `destroy_auth_key`, `get_future_salts`, несколько ключей на DC, пометка ключей на удаление.
+- [ ] Временные ключи: `p_q_inner_data_temp_dc`, `bind_auth_key_inner`, `mtproto_dc_key_binder`.
+- [ ] CDN-ключи и CDN-загрузка (если клиенту нужна загрузка файлов через CDN).
+- [ ] Проверить/исправить подписи RSA-ключей в `rsa.d:210-214`
+  (`0xd09d1d85de64fd85` = тестовый DC, `0xb25898df208d2603` = production) и добавить
+  полный набор публичных ключей эталона с проверкой фингерпринтов из `resPQ`.
+- [ ] Тесты: round-trip `SessionState`, отказ на битой/несовместимой версии,
+  ветки `destroy_auth_key` и `bind_auth_key_inner`.
+
+## Этап 5. API-слой и обновления для своего клиента (приоритет 3)
+
+- [ ] Авторизация пользователя: `auth.sendCode`, `auth.signIn`, 2FA, `auth.loginToken`,
+  `auth.exportAuthorization`/`importAuthorization` в реальном потоке миграции DC
+  (сейчас только кодеки в `api.d`), `floodWaitSeconds` с паузой и повтором.
+- [ ] Машина состояний обновлений: `updates.getState`, `updates.getDifference`,
+  `updates.channelDifference`, `updatesTooLong`, хранение `pts`/`seq`,
+  доставка обновлений приложению. Декодеры и схема на 1369 конструкторов уже есть
+  (`api.d:334-406`, `objects.d`, `schema.d`, `tlwalk.d`).
+- [ ] Связать `client-api` (сгенерированные типы/функции) с рантаймом `mtp`, чтобы приложение
+  не писало TL-кодеки вручную.
+- [ ] Живой прогон с реальными кредами и номером/ботом: сейчас заблокирован по
+  `PLAN.md:167-171` (`PHONE_CODE_INVALID`, нет токена бота).
+
+## Этап 6. Публичный интерфейс для своего клиента
+
+- [ ] Асинхронный клиентский API: `connect(proxy, dc)`, `invoke(request)`, поток `updates`,
+  `SessionState` наружу, без файлового I/O и глобального состояния внутри библиотеки.
+- [ ] Конфигурация приложения: креды, прокси (`None`/`SOCKS5`/`MTProxy`), путь сохранения
+  состояния, режим test/production DC.
+- [ ] Пример приложения и интеграционный тест, повторяющий сценарий эталона:
+  запуск -> загрузка ключей -> `help.getConfig` -> получение updates.
+
+## Проверка
+
+1. Юнит-тесты `dub test` в `mtp/` на всех этапах; новые фикстуры на фейковом прокси.
+2. Живой прогон через SOCKS5/Tor и через рабочий MTProto proxy на тестовом и production DC.
+3. Сверка с эталоном: layer, `initConnection`, формат obfuscated2, последовательность
+   service-сообщений, количество и жизненный цикл ключей.
+
+## Принятые решения
+
+- Первая версия транспорта: TCP + SOCKS5 + MTProxy secret. HTTP/TLS/WebSocket (и Web/WSS-прокси)
+  в первую версию не входят.
+- Форматы секретов (`ee`, `dd`) сначала сверить с эталоном 7.0.5 по бинарнику и рабочим прокси,
+  затем покрыть тестами только реально поддерживаемые.
+- Шифрование файла `SessionState` делает клиент: `mtp` отдаёт только `serialize`/`deserialize`
+  без файлового I/O, приложение шифрует ключом клиента и пишет файл с правами `0600`
+  (корневой `PLAN.md` §6).
