@@ -5,7 +5,7 @@ import tgng.mtp.obfuscated: ObfuscatedTransport;
 import tgng.mtp.framing: FramingKind;
 import tgng.mtp.dh: DhTransport, DhResult, performHandshake;
 import tgng.mtp.rsa: RsaPublicKey, testPem;
-import tgng.mtp.api: decodeAuthSentCode, encodeAuthImportBotAuthorization,
+import tgng.mtp.api: ClientConfig, decodeAuthSentCode, encodeAuthImportBotAuthorization,
 	encodeAuthSendCode, encodeAuthSignIn, encodeHelpGetConfig, encodeInitConnection,
 	encodeInvokeWithLayer, isAuthAuthorization, mtprotoLayer, uintAt;
 import tgng.mtp.connection: MtpConnection;
@@ -65,9 +65,11 @@ void main()
 
 		auto conn = new MtpConnection(transport, result.authKey, cast(long) result.authKeyId,
 			result.serverSalt, result.timeOffset);
+		ClientConfig cfg;
+		cfg.apiId = testApiId;
+		cfg.apiHash = testApiHash;
 		auto query = encodeInvokeWithLayer(mtprotoLayer,
-			encodeInitConnection(testApiId, "desktop", "linux", "1.0", "en", "", "en",
-				encodeHelpGetConfig()));
+			encodeInitConnection(cfg, encodeHelpGetConfig()));
 		auto config = conn.invoke(query);
 		say(format("config %d bytes, constructor %08x", config.length, config[0 .. 4].uintAt));
 

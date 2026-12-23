@@ -12,12 +12,35 @@ private string _asString(const(ubyte)[] data) @trusted
 	return cast(string) data.idup;
 }
 
-/// Layer advertised in `invokeWithLayer`, the one TDLib sends.
-enum int mtprotoLayer = 230;
+/// Layer advertised in `invokeWithLayer`, matching Telegram Desktop 7.0.5.
+enum int mtprotoLayer = 237;
+
+/// Proxy address passed in `initConnection` when connecting through MTProxy.
+struct ClientProxy
+{
+	string address;
+	ushort port;
+}
+
+/// Client identity passed to `initConnection` and to the auth methods.
+struct ClientConfig
+{
+	int apiId;
+	string apiHash;
+	string deviceModel = "desktop";
+	string systemVersion = "linux";
+	string appVersion = "1.0";
+	string systemLangCode = "en";
+	string langPack = "";
+	string langCode = "en";
+	/// Empty address means no proxy field is included.
+	ClientProxy proxy;
+}
 
 enum uint helpGetConfigId = 0xC4F9186B;
 enum uint configId = 0xCC1A241E;
 enum uint initConnectionId = 0xC1CD5EA9;
+enum uint inputClientProxyId = 0x75588B3F;
 enum uint invokeWithLayerId = 0xDA9B0D0D;
 enum uint codeSettingsId = 0xAD253D78;
 enum uint authSendCodeId = 0xA677244F;
@@ -81,19 +104,53 @@ ubyte[] encodeHelpGetConfig() @safe
 	return w.data;
 }
 
-/// `initConnection#c1cd5ea9` with empty flags, without proxy and params.
+/// `inputClientProxy#75588b3f address:string port:int = InputClientProxy`.
+ubyte[] encodeInputClientProxy(string address, ushort port) @safe
+{
+	auto w = TlWriter();
+	w.putConstructor(inputClientProxyId);
+	w.putBytes(cast(const(ubyte)[]) address);
+	w.putInt(port);
+	return w.data;
+}
+
+/// `initConnection#c1cd5ea9` with optional `proxy` (bit 0) and `params` (bit 1).
+ubyte[] encodeInitConnection(const ref ClientConfig cfg, const(ubyte)[] query,
+	const(ubyte)[] paramsJson = null) @safe
+{
+	bool hasProxy = cfg.proxy.address.length > 0;
+	bool hasParams = paramsJson.length > 0;
+	int flags = (hasProxy ? 1 : 0) | (hasParams ? 2 : 0);
+
+	auto w = TlWriter();
+	w.putConstructor(initConnectionId);
+	w.putInt(flags);
+	w.putInt(cfg.apiId);
+	foreach (s; [cfg.deviceModel, cfg.systemVersion, cfg.appVersion,
+		cfg.systemLangCode, cfg.langPack, cfg.langCode])
+		w.putBytes(cast(const(ubyte)[]) s);
+	if (hasProxy)
+		w.buf.put(encodeInputClientProxy(cfg.proxy.address, cfg.proxy.port));
+	if (hasParams)
+		w.buf.put(paramsJson);
+	w.buf.put(query);
+	return w.data;
+}
+
+/// Convenience overload for callers without a full `ClientConfig`.
 ubyte[] encodeInitConnection(int apiId, string deviceModel, string systemVersion,
 	string appVersion, string systemLangCode, string langPack, string langCode,
 	const(ubyte)[] query) @safe
 {
-	auto w = TlWriter();
-	w.putConstructor(initConnectionId);
-	w.putInt(0);
-	w.putInt(apiId);
-	foreach (s; [deviceModel, systemVersion, appVersion, systemLangCode, langPack, langCode])
-		w.putBytes(cast(const(ubyte)[]) s);
-	w.buf.put(query);
-	return w.data;
+	ClientConfig cfg;
+	cfg.apiId = apiId;
+	cfg.deviceModel = deviceModel;
+	cfg.systemVersion = systemVersion;
+	cfg.appVersion = appVersion;
+	cfg.systemLangCode = systemLangCode;
+	cfg.langPack = langPack;
+	cfg.langCode = langCode;
+	return encodeInitConnection(cfg, query);
 }
 
 /// `invokeWithLayer#da9b0d0d {X:Type} layer:int query:!X = X`
@@ -654,10 +711,44 @@ bool isAuthAuthorization(const(ubyte)[] body) @safe pure nothrow
 
 	enforce(layer[0 .. 4].uintAt == invokeWithLayerId, "outer id");
 	enforce(layer[4 .. 8].uintAt == mtprotoLayer, "layer number");
+	enforce(layer[4 .. 8].uintAt == 237, "layer matches the official client");
 	enforce(layer[8 .. 12].uintAt == initConnectionId, "inner id");
 	enforce(layer[12 .. 16].uintAt == 0, "empty flags");
 	enforce(layer[16 .. 20].uintAt == 1, "api_id follows flags");
 	enforce(layer[$ - 4 .. $] == query, "query is appended verbatim");
+}
+
+@safe unittest // initConnection carries proxy and params behind their flag bits
+{
+	ClientConfig cfg;
+	cfg.apiId = 2040;
+	cfg.apiHash = "public_hash";
+	cfg.proxy = ClientProxy("proxy.example", 443);
+	auto query = encodeHelpGetConfig();
+	auto params = cast(const(ubyte)[]) "\x70\x7b\x6d\x3f"; // jsonNull#3f6d7b70
+	auto body = encodeInitConnection(cfg, query, params);
+
+	auto r = TlReader(body);
+	enforce(r.readConstructor() == initConnectionId, "initConnection id");
+	enforce(r.readInt() == 3, "proxy and params flags are set");
+	enforce(r.readInt() == 2040, "api_id");
+	foreach (s; [cfg.deviceModel, cfg.systemVersion, cfg.appVersion,
+		cfg.systemLangCode, cfg.langPack, cfg.langCode])
+		enforce(_asString(r.readBytes()) == s, "identity string");
+	enforce(r.readConstructor() == inputClientProxyId, "InputClientProxy is serialized");
+	enforce(_asString(r.readBytes()) == "proxy.example", "proxy address");
+	enforce(r.readInt() == 443, "proxy port");
+	enforce(r.readConstructor() == 0x3f6d7b70, "params JSONValue follows proxy");
+	enforce(r.data[r.pos .. $] == query, "query is appended last");
+}
+
+@safe unittest // proxy address alone sets only flag bit 0
+{
+	ClientConfig cfg;
+	cfg.apiId = 2040;
+	cfg.proxy = ClientProxy("127.0.0.1", 9050);
+	auto body = encodeInitConnection(cfg, encodeHelpGetConfig());
+	enforce(body[4 .. 8].uintAt == 1, "only proxy flag is set");
 }
 
 @safe unittest // auth.sendCode carries phone, api id and hash with empty settings

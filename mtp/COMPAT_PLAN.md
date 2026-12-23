@@ -61,13 +61,15 @@
 
 ## Этап 2. Идентичность клиента и layer (приоритет 1)
 
-- [ ] `api.d:16`: `mtprotoLayer = 230` -> `237`, сверить с `tlgen/scheme/telegram_api.tl`
-  и при необходимости обновить сгенерированные `client-api` и `source/tgng/mtp/schema.d`.
-- [ ] `encodeInitConnection` (`api.d:85-97`): поддержать флаги `InputClientProxy`
-  (`inputClientProxy#75588b3f`) и `params:JSONValue`, передавать адрес/порт прокси.
-- [ ] Вынести `api_id`/`api_hash`, `device_model`, `system_version`, `app_version`, `lang_pack`,
-  `lang_code` в конфигурацию приложения; значения эталона хранить только вне репозитория.
-- [ ] Тесты: байтовый каркас `invokeWithLayer(237, initConnection(flags, ..., proxy, query))`.
+- [x] `api.d`: `mtprotoLayer = 237`, сверен с эталоном; обновить генератор `tools/gen_schema.py`
+  (теперь включаются имена с пространствами имён) и перегенерировать `schema.d`: 2559 конструкторов
+  вместо 1369, включая конструкторы layer 237.
+- [x] `encodeInitConnection` (`api.d`): поддержаны флаги `InputClientProxy`
+  (`inputClientProxy#75588b3f`, бит 0) и `params:JSONValue` (бит 1), старый overload сохранён.
+- [x] Введена `ClientConfig` (`apiId`, `apiHash`, device/app строки, `ClientProxy`),
+  используется в `probe.d` и `integration.d`; реальные креды хранятся только вне репозитория.
+- [x] Тесты: байтовый каркас `invokeWithLayer(237, initConnection(flags, ..., proxy, params, query))`;
+  живой прогон `probe` и `integration` на layer 237 через Tor прошёл (help.getConfig, sendCode, миграция DC).
 
 ## Этап 3. Транспорт и прокси (приоритет 2)
 

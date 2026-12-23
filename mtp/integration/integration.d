@@ -8,7 +8,7 @@ import tgng.mtp.dh: performHandshake;
 import tgng.mtp.rsa: RsaPublicKey, mainPem;
 import tgng.mtp.connection: MtpConnection;
 import tgng.mtp.rpc: RpcError, migrationDc;
-import tgng.mtp.api: decodeAuthSentCode, decodeFirstUser, encodeAuthSendCode,
+import tgng.mtp.api: ClientConfig, decodeAuthSentCode, decodeFirstUser, encodeAuthSendCode,
     encodeAuthSignIn, encodeInitConnection, encodeInvokeWithLayer, encodeUsersGetUsersSelf,
     mtprotoLayer;
 
@@ -69,8 +69,17 @@ void main()
         try
         {
             auto conn = connect(dcId, host, proxy);
+            ClientConfig cfg;
+            cfg.apiId = creds.apiId;
+            cfg.apiHash = creds.apiHash;
+            cfg.deviceModel = environment.get("TG_DEVICE_MODEL", "desktop");
+            cfg.systemVersion = environment.get("TG_SYSTEM_VERSION", "linux");
+            cfg.appVersion = environment.get("TG_APP_VERSION", "1.0");
+            cfg.systemLangCode = environment.get("TG_SYSTEM_LANG_CODE", "en");
+            cfg.langPack = environment.get("TG_LANG_PACK", "");
+            cfg.langCode = environment.get("TG_LANG_CODE", "en");
             auto sent = conn.invoke(encodeInvokeWithLayer(mtprotoLayer,
-                encodeInitConnection(creds.apiId, "desktop", "linux", "1.0", "en", "", "en",
+                encodeInitConnection(cfg,
                     encodeAuthSendCode(creds.phone, creds.apiId, creds.apiHash))));
             auto sentCode = decodeAuthSentCode(sent);
             writeln("code sent, type ", sentCode.typeId, ", hash ", sentCode.phoneCodeHash);

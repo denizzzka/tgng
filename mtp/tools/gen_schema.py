@@ -14,7 +14,7 @@ with open(src_path) as f:
         s = line.strip()
         if not s or s.startswith('//') or s.startswith('---'):
             continue
-        m = re.match(r'^(\w+)#([0-9a-fA-F]+)\s+(.*?)=\s*(.+?);$', s)
+        m = re.match(r'^([A-Za-z_0-9.]+)#([0-9a-fA-F]+)\s+(.*?)=\s*(.+?);$', s)
         if not m:
             continue
         name, idhex, rest, _result = m.groups()
