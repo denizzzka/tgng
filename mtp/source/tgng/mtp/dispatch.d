@@ -81,6 +81,15 @@ DispatchResult dispatch(ref RpcQueue queue, long messageId, const(ubyte)[] body,
 	if (id == msgsAckId)
 		return r;
 
+	if (id == newSessionCreatedId)
+	{
+		enforce!DispatchException(body.length >= 28, "new_session_created is truncated");
+		ubyte[8] saltBytes = body[20 .. 28];
+		queue.session.salt = littleEndianToNative!long(saltBytes);
+		r.acks ~= messageId;
+		return r;
+	}
+
 	if (isRpcResult(body))
 	{
 		auto res = parseRpcResult(body);
@@ -135,6 +144,8 @@ DispatchResult dispatch(ref RpcQueue queue, long messageId, const(ubyte)[] body,
 	r.acks ~= messageId;
 	return r;
 }
+
+private enum uint newSessionCreatedId = 0x9ec20908;
 
 private void _dropRequest(ref RpcQueue queue, long reqMsgId) @safe
 {
@@ -202,6 +213,21 @@ private void _dropRequest(ref RpcQueue queue, long reqMsgId) @safe
 	auto r = dispatch(q, serverMsgId, encodePong(1, 42), 1_700_000_120L);
 	enforce(r.serverTime == 1_700_000_123L, "server time is taken from msg_id");
 	enforce(r.acks == [serverMsgId], "pong is acked");
+}
+
+@safe unittest // new_session_created adopts the fresh server salt
+{
+	import std.bitmanip: nativeToLittleEndian;
+	import tgng.mtp.session: Session;
+
+	RpcQueue q;
+	q.session = Session.random();
+	auto body = new ubyte[28];
+	body[0 .. 4] = nativeToLittleEndian(newSessionCreatedId)[];
+	body[20 .. 28] = nativeToLittleEndian(0x123456789abcdef0L)[];
+	auto r = dispatch(q, 0x5000, body, 1_700_000_000L);
+	enforce(q.session.salt == 0x123456789abcdef0L, "new salt is adopted");
+	enforce(r.acks == [0x5000L], "new_session_created is acked");
 }
 
 @safe unittest // unknown bodies are delivered as updates and acked

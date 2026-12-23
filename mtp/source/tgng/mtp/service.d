@@ -24,7 +24,6 @@ enum uint pingDelayDisconnectId = 0xf3427b8c;
 enum uint pongId = 0x347773c5;
 enum uint msgsAckId = 0x62d6b459;
 enum uint gzipPackedId = 0x3072cfa1;
-enum uint vectorId = 0x1cb5c415;
 
 /// Inflates a gzip or zlib stream; `winbits` 47 auto-detects the header.
 private ubyte[] _gunzip(const(ubyte)[] data) @trusted
@@ -61,22 +60,21 @@ struct ContainerMessage
 	ubyte[] body;
 }
 
-/// Builds `msg_container#73f1f8dc messages:vector<%Message>`.
+/// Builds `msg_container#73f1f8dc messages:vector<%Message>` (bare vector: count first).
 ubyte[] encodeMsgContainer(const(ContainerMessage)[] msgs) @safe
 {
-	size_t size = 12;
+	size_t size = 8;
 	foreach (ref m; msgs)
 		size += 4 + 12 + m.body.length;
 	auto buf = new ubyte[size];
 	buf[0 .. 4] = nativeToLittleEndian(msgContainerId)[];
-	buf[4 .. 8] = nativeToLittleEndian(vectorId)[];
-	buf[8 .. 12] = nativeToLittleEndian(cast(int) msgs.length)[];
-	size_t off = 12;
+	buf[4 .. 8] = nativeToLittleEndian(cast(int) msgs.length)[];
+	size_t off = 8;
 	foreach (ref m; msgs)
 	{
-		buf[off .. off + 4] = nativeToLittleEndian(cast(int) (12 + m.body.length))[];
-		buf[off + 4 .. off + 12] = nativeToLittleEndian(m.messageId)[];
-		buf[off + 12 .. off + 16] = nativeToLittleEndian(m.seqNo)[];
+		buf[off .. off + 8] = nativeToLittleEndian(m.messageId)[];
+		buf[off + 8 .. off + 12] = nativeToLittleEndian(m.seqNo)[];
+		buf[off + 12 .. off + 16] = nativeToLittleEndian(cast(int) m.body.length)[];
 		buf[off + 16 .. off + 16 + m.body.length] = m.body;
 		off += 16 + m.body.length;
 	}
@@ -92,31 +90,29 @@ bool isMsgContainer(const(ubyte)[] body) @safe pure nothrow
 /// Parses `msg_container`; each inner body is checked against its declared length.
 ContainerMessage[] parseMsgContainer(const(ubyte)[] body) @safe
 {
-	enforce!ServiceException(body.length >= 12, "msg_container is truncated");
+	enforce!ServiceException(body.length >= 8, "msg_container is truncated");
 	enforce!ServiceException(isMsgContainer(body), "not a msg_container");
-	ubyte[4] vecBytes = body[4 .. 8];
-	enforce!ServiceException(littleEndianToNative!uint(vecBytes) == vectorId, "msg_container without vector");
-	ubyte[4] countBytes = body[8 .. 12];
-	immutable count = littleEndianToNative!int(countBytes);
+	immutable count = littleEndianToNative!int(body[4 .. 8]);
 	enforce!ServiceException(count >= 0, "negative container size");
 
 	ContainerMessage[] out_;
-	size_t off = 12;
+	size_t off = 8;
 	foreach (_; 0 .. count)
 	{
 		enforce!ServiceException(off + 16 <= body.length, "container message header is truncated");
-		ubyte[4] lenBytes = body[off .. off + 4];
-		immutable length = littleEndianToNative!int(lenBytes);
-		enforce!ServiceException(length >= 8, "container message is shorter than its id");
-		enforce!ServiceException(off + 4 + cast(size_t) length <= body.length, "container message is truncated");
 		ContainerMessage m;
-		ubyte[8] idBytes = body[off + 4 .. off + 12];
-		ubyte[4] seqBytes = body[off + 12 .. off + 16];
+		ubyte[8] idBytes = body[off .. off + 8];
+		ubyte[4] seqBytes = body[off + 8 .. off + 12];
+		ubyte[4] lenBytes = body[off + 12 .. off + 16];
 		m.messageId = littleEndianToNative!long(idBytes);
 		m.seqNo = littleEndianToNative!int(seqBytes);
-		m.body = body[off + 16 .. off + 4 + cast(size_t) length].dup;
+		immutable length = littleEndianToNative!int(lenBytes);
+		enforce!ServiceException(length >= 0, "negative container message size");
+		enforce!ServiceException(off + 16 + cast(size_t) length <= body.length,
+			"container message is truncated");
+		m.body = body[off + 16 .. off + 16 + cast(size_t) length].dup;
 		out_ ~= m;
-		off += 4 + cast(size_t) length;
+		off += 16 + cast(size_t) length;
 	}
 	enforce!ServiceException(off == body.length, "trailing bytes after container");
 	return out_;
@@ -249,6 +245,20 @@ ubyte[] encodePong(long messageId, long pingId) @safe
 	enforce(parsed[0].messageId == 11 && parsed[0].seqNo == 1, "first header");
 	enforce(parsed[0].body == a.body, "first body");
 	enforce(parsed[1].messageId == 22 && parsed[1].body.length == 5, "second message");
+}
+
+@safe unittest // msg_container uses a bare count, not a vector constructor
+{
+	ubyte[] wire = [0xdc, 0xf8, 0xf1, 0x73,
+		1, 0, 0, 0,
+		11, 0, 0, 0, 0, 0, 0, 0,
+		1, 0, 0, 0,
+		3, 0, 0, 0,
+		'a', 'b', 'c'];
+	auto parsed = parseMsgContainer(wire);
+	enforce(parsed.length == 1 && parsed[0].messageId == 11, "bare count is parsed");
+	enforce(parsed[0].body == cast(ubyte[]) "abc".dup, "inner body is parsed");
+	enforce(encodeMsgContainer(parsed) == wire, "encoding matches the wire format");
 }
 
 @safe unittest // truncated container is rejected
