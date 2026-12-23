@@ -1,27 +1,23 @@
-/// Encrypted MTProto session on top of an authenticated connection.
+/// Long-lived encrypted MTProto session on top of an authenticated connection.
 ///
-/// Sends one query and waits for its `rpc_result`, handling message
-/// containers, `bad_server_salt` and `msgs_ack` on the way.
+/// Handles outgoing queues, acknowledgements, resends, keepalive, service
+/// messages and update delivery. `invoke` remains a convenience wrapper.
 module tgng.mtp.connection;
 
 import tgng.mtp.container: PlainMessage, decryptMessage, encryptMessage;
 import tgng.mtp.dh: DhTransport;
-import tgng.mtp.rpc: RpcError, RpcQueue, isRpcError, isRpcResult, parseRpcError,
-	parseRpcResult;
-import tgng.mtp.service: isBadMsg, parseBadMsg;
-import tgng.mtp.session: Session;
+import tgng.mtp.dispatch: dispatch;
+import tgng.mtp.rpc: IncomingFilter, RpcError, RpcQueue, encodeMsgsAck,
+	parseRpcError, parseRpcResult, isRpcResult, isRpcError;
+import tgng.mtp.service: ContainerMessage, encodeMsgContainer,
+	encodePingDelayDisconnect, gzipPackedId, gzipPayload, msgsAckId;
+import tgng.mtp.session: Session, unixNow;
+import tgng.mtp.transport: TimedTransport;
 
-import std.bitmanip: littleEndianToNative;
-import std.conv: hexString;
+import core.time: Duration, MonoTime, msecs, seconds;
+import std.algorithm: min;
+import std.bitmanip: littleEndianToNative, nativeToLittleEndian;
 import std.exception: enforce;
-import std.zlib: uncompress;
-
-/// Reads a little-endian uint from the first four bytes of `b`.
-private uint uintAt(const(ubyte)[] b) @safe pure nothrow
-{
-	return cast(uint) b[0] | cast(uint) b[1] << 8 | cast(uint) b[2] << 16
-		| cast(uint) b[3] << 24;
-}
 
 /// Raised when the session cannot get an answer.
 class ConnectionException: Exception
@@ -32,38 +28,20 @@ class ConnectionException: Exception
 	}
 }
 
-enum uint messageContainerId = 0x73F1F8DC;
-enum uint gzipPackedId = 0x3072CFA1;
-enum uint msgsAckReceivedId = 0x62D6B459;
-
-/// Inflates a gzip or zlib stream; `winbits` 47 auto-detects the header.
-private ubyte[] _gunzip(const(ubyte)[] data) @trusted
+/// One completed RPC answer.
+struct Response
 {
-	return cast(ubyte[]) uncompress(data, 0, 47);
+	long messageId;
+	ubyte[] result;
+	RpcError error;
 }
 
-/// Unpacks the TL string inside a `gzip_packed#3072cfa1` body.
-ubyte[] gzipPayload(const(ubyte)[] body) @safe
+private ubyte[] _hex(string s) @trusted
 {
-	enforce!ConnectionException(body.length >= 5, "truncated gzip_packed");
-	size_t length;
-	size_t offset;
-	if (body[4] < 0xfe)
-	{
-		length = body[4];
-		offset = 5;
-	}
-	else
-	{
-		enforce!ConnectionException(body.length >= 8, "truncated gzip_packed length");
-		length = body[5] | cast(size_t) body[6] << 8 | cast(size_t) body[7] << 16;
-		offset = 8;
-	}
-	enforce!ConnectionException(offset + length <= body.length, "truncated gzip_packed data");
-	return _gunzip(body[offset .. offset + length]);
+	return cast(ubyte[]) s.dup;
 }
 
-/// One query/answer exchange over a shared framed transport.
+/// Encrypted session that can stay open across many requests.
 final class MtpConnection
 {
 	private
@@ -71,8 +49,18 @@ final class MtpConnection
 		DhTransport _transport;
 		ubyte[] _authKey;
 		long _authKeyId;
-		Session _session;
 		RpcQueue _queue;
+		IncomingFilter _filter;
+		Response[long] _responses;
+		ubyte[][] _updates;
+		MonoTime _lastActivity;
+		MonoTime _lastPingAt;
+		long _lastPingId;
+		Duration _readTimeout = Duration.max;
+		Duration _operationTimeout = 60.seconds;
+		Duration _pingInterval = 30.seconds;
+		Duration _pingDelay = 60.seconds;
+		bool _closed;
 	}
 
 	this(DhTransport transport, const(ubyte)[] authKey, long authKeyId,
@@ -81,142 +69,372 @@ final class MtpConnection
 		_transport = transport;
 		_authKey = authKey.dup;
 		_authKeyId = authKeyId;
-		_session = Session.random();
-		_session.salt = littleEndianToNative!long(serverSalt[]);
-		_session.counter.timeOffset = timeOffset;
-		_queue.session = _session;
+		_queue.session = Session.random();
+		_queue.session.salt = littleEndianToNative!long(serverSalt[]);
+		_queue.session.counter.timeOffset = timeOffset;
+		_filter.sessionId = _queue.session.sessionId;
+		_filter.timeOffset = timeOffset;
+		_lastActivity = MonoTime.currTime;
+		_lastPingAt = _lastActivity;
 	}
 
-	/// Sends `query` and returns its result body.
-	///
-	/// Server packets may carry acks, session and salt notices before the
-	/// answer, so the loop keeps reading until the matching rpc_result.
+	@property bool closed() const @safe pure nothrow { return _closed; }
+
+	@property Duration readTimeout() const @safe pure nothrow { return _readTimeout; }
+	@property void readTimeout(Duration d) @safe pure nothrow { _readTimeout = d; }
+
+	@property Duration operationTimeout() const @safe pure nothrow { return _operationTimeout; }
+	@property void operationTimeout(Duration d) @safe pure nothrow { _operationTimeout = d; }
+
+	@property Duration pingInterval() const @safe pure nothrow { return _pingInterval; }
+	@property void pingInterval(Duration d) @safe pure nothrow { _pingInterval = d; }
+
+	@property Session session() const @safe pure nothrow { return _queue.session; }
+
+	/// Enqueues `query` and sends it together with any owed acks, resends or keepalive.
+	long send(const(ubyte)[] query) @safe
+	{
+		enforce!ConnectionException(!_closed, "connection is closed");
+		auto msg = _queue.push(query);
+		_flush(msg, true);
+		return msg.messageId;
+	}
+
+	/// Sends one query and waits for its answer; used by simple callers.
 	ubyte[] invoke(const(ubyte)[] query) @safe
 	{
-		auto msg = _queue.push(query);
-		_send(msg);
-
-		foreach (round; 0 .. 100)
-		{
-			foreach (body; _receiveAll())
-			{
-				if (isRpcResult(body))
-				{
-					auto r = parseRpcResult(body);
-					if (r.reqMsgId != msg.messageId)
-						continue;
-					_queue.take(r.reqMsgId);
-					if (isRpcError(r.result))
-						throw parseRpcError(r.result);
-					// Large results may arrive packed.
-					if (r.result.length >= 4 && r.result.uintAt == gzipPackedId)
-						return r.result.gzipPayload;
-					return r.result;
-				}
-				if (isRpcError(body))
-					throw parseRpcError(body);
-				if (isBadMsg(body))
-				{
-					auto n = parseBadMsg(body);
-					if (n.badMsgId != msg.messageId)
-						continue;
-					_queue.applyBadMsg(n);
-					_session.salt = _queue.session.salt;
-					msg = _queue.push(query);
-					_send(msg);
-				}
-			}
-		}
-		throw new ConnectionException("no rpc_result for the query");
+		immutable id = send(query);
+		auto resp = waitFor(id, _operationTimeout);
+		if (resp.error !is null)
+			throw resp.error;
+		if (resp.result.length >= 4
+			&& littleEndianToNative!uint(resp.result[0 .. 4]) == gzipPackedId)
+			return gzipPayload(resp.result);
+		return resp.result;
 	}
 
-	private void _send(ref const PlainMessage msg) @safe
+	/// Waits until the answer to `messageId` arrives, driving timers while waiting.
+	Response waitFor(long messageId, Duration timeout = Duration.max) @safe
+	{
+		if (auto p = messageId in _responses)
+		{
+			auto resp = *p;
+			_responses.remove(messageId);
+			return resp;
+		}
+		auto deadline = MonoTime.currTime + timeout;
+		while (true)
+		{
+			enforce!ConnectionException(!_closed, "connection is closed");
+			auto remaining = deadline - MonoTime.currTime;
+			enforce!ConnectionException(remaining > Duration.zero,
+				"no rpc_result for the query");
+			pump(min(remaining, _readTimeout));
+			if (auto p = 0L in _responses)
+			{
+				auto resp = *p;
+				_responses.remove(0L);
+				return resp;
+			}
+			if (auto p = messageId in _responses)
+			{
+				auto resp = *p;
+				_responses.remove(messageId);
+				return resp;
+			}
+		}
+	}
+
+	/// One read/timer cycle; safe to call from an event loop without blocking longer
+	/// than `timeout` or the next keepalive/resend deadline.
+	void pump(Duration timeout = Duration.zero) @safe
+	{
+		enforce!ConnectionException(!_closed, "connection is closed");
+		if (auto timed = cast(TimedTransport) _transport)
+		{
+			auto wait = min(timeout, _nextTimerWait());
+			if (!timed.waitForData(wait))
+			{
+				_flush();
+				return;
+			}
+		}
+		_receiveOne();
+	}
+
+	/// Flushes due acks, resends and keepalive without reading from the transport.
+	void flushTimers() @safe
+	{
+		enforce!ConnectionException(!_closed, "connection is closed");
+		_flush();
+	}
+
+	/// Takes updates delivered by the server since the previous call.
+	ubyte[][] takeUpdates() @safe
+	{
+		auto result = _updates;
+		_updates = null;
+		return result;
+	}
+
+	/// Reattaches a new transport after a disconnect and resyncs the session.
+	void reconnect(DhTransport transport) @safe
+	{
+		_transport = transport;
+		_closed = false;
+		_queue.session = Session.random();
+		_filter.sessionId = _queue.session.sessionId;
+		_filter.duplicates = typeof(_filter.duplicates)();
+		_responses = null;
+		// Force pending requests to be resent immediately on the new connection.
+		_lastActivity = MonoTime.currTime - _queue.resendTimeoutMs.msecs;
+		_lastPingAt = _lastActivity;
+		_flush();
+	}
+
+	void close() @safe
+	{
+		_closed = true;
+		_transport = null;
+	}
+
+	private Duration _nextTimerWait() const @safe
+	{
+		auto now = MonoTime.currTime;
+		immutable sinceActivity = (now - _lastActivity).total!"msecs";
+		immutable untilResend = _queue.resendTimeoutMs > sinceActivity
+			? (_queue.resendTimeoutMs - sinceActivity).msecs : Duration.zero;
+		immutable sincePing = now - _lastPingAt;
+		immutable untilPing = sincePing < _pingInterval
+			? _pingInterval - sincePing : Duration.zero;
+		return min(untilResend, untilPing);
+	}
+
+	private void _receiveOne() @safe
+	{
+		try
+		{
+			auto packet = _transport.receive();
+			if (packet.length == 4)
+				return; // quick ack
+			auto msg = decryptMessage(packet, _authKey, false);
+			immutable nowSeconds = unixNow();
+			if (!_filter.accept(msg, nowSeconds))
+				return;
+			_lastActivity = MonoTime.currTime;
+
+			auto r = dispatch(_queue, msg.messageId, msg.body, nowSeconds);
+			foreach (id; r.acks)
+				_queue.acknowledge(id);
+			foreach (reply; r.replies)
+				_sendPlain(_makeOutgoing(reply, false));
+			if (r.serverTime != 0)
+			{
+				_filter.timeOffset = r.serverTime - nowSeconds;
+				_queue.session.counter.syncTime(cast(int) r.serverTime);
+			}
+			_updates ~= r.updates;
+			if (r.answeredMsgId != 0 || r.error !is null)
+				_responses[r.answeredMsgId] = Response(r.answeredMsgId, r.result, r.error);
+		}
+		catch (Exception e)
+		{
+			_closed = true;
+			throw e;
+		}
+		_flush();
+	}
+
+	private PlainMessage _makeOutgoing(const(ubyte)[] body, bool contentRelated) @safe
+	{
+		PlainMessage m;
+		m.salt = _queue.session.salt;
+		m.sessionId = _queue.session.sessionId;
+		m.messageId = _queue.session.counter.nextMsgId();
+		m.seqNo = _queue.session.counter.nextSeqNo(contentRelated);
+		m.body = body.dup;
+		return m;
+	}
+
+	private PlainMessage _makeContainer(const(PlainMessage)[] msgs) @safe
+	{
+		ContainerMessage[] inner;
+		inner.reserve(msgs.length);
+		foreach (ref m; msgs)
+			inner ~= ContainerMessage(m.messageId, m.seqNo, m.body.dup);
+		return _makeOutgoing(encodeMsgContainer(inner), false);
+	}
+
+	private void _sendPlain(const(PlainMessage) msg) @safe
 	{
 		_transport.send(encryptMessage(msg, _authKey, _authKeyId, true));
 	}
 
-	/// Receives one packet, decrypts it and flattens containers.
-	private ubyte[][] _receiveAll() @safe
+	private void _flush(PlainMessage extra = PlainMessage.init,
+		bool hasExtra = false) @safe
 	{
-		while (true)
+		if (_closed)
+			return;
+
+		PlainMessage[] out_;
+		auto acks = _queue.takeAcks();
+		if (acks !is null)
+			out_ ~= _makeOutgoing(acks, false);
+
+		auto now = MonoTime.currTime;
+		immutable deltaMs = (now - _lastActivity).total!"msecs";
+		_lastActivity = now;
+		foreach (m; _queue.dueResends(deltaMs > 0 ? deltaMs : 0))
+			out_ ~= m;
+
+		if (now - _lastPingAt >= _pingInterval)
 		{
-			auto packet = _transport.receive();
-			// Transport errors throw in the frame layer; a 4-byte payload is a quick ack.
-			if (packet.length == 4)
-				continue;
-
-			auto msg = decryptMessage(packet, _authKey, false);
-			_queue.acknowledge(msg.messageId);
-
-			ubyte[][] out_;
-			_expand(msg.body, out_);
-			return out_;
+			++_lastPingId;
+			auto ping = encodePingDelayDisconnect(_lastPingId,
+				cast(int) _pingDelay.total!"seconds");
+			out_ ~= _makeOutgoing(ping, false);
+			_lastPingAt = now;
 		}
-	}
 
-	private static void _expand(const(ubyte)[] body, ref ubyte[][] out_) @safe
-	{
-		enforce!ConnectionException(body.length >= 4, "empty MTProto body");
-		switch (body.uintAt)
+		if (hasExtra)
 		{
-		case messageContainerId:
-			enforce!ConnectionException(body.length >= 8, "truncated container");
-			immutable count = littleEndianToNative!uint(body[4 .. 8]);
-			auto rest = body[8 .. $];
-			foreach (_; 0 .. count)
+			if (out_.length == 0)
+				_sendPlain(extra);
+			else
 			{
-				enforce!ConnectionException(rest.length >= 16, "truncated container message");
-				immutable length = littleEndianToNative!uint(rest[12 .. 16]);
-				enforce!ConnectionException(rest.length >= 16 + length, "truncated container body");
-				out_ ~= rest[16 .. 16 + length].dup;
-				rest = rest[16 + length .. $];
+				out_ ~= extra;
+				_sendPlain(_makeContainer(out_));
 			}
-			break;
-		case gzipPackedId:
-			_expand(body.gzipPayload, out_);
-			break;
-		default:
-			out_ ~= body.dup;
-			break;
+			return;
 		}
+		if (out_.length == 1)
+			_sendPlain(out_[0]);
+		else if (out_.length > 1)
+			_sendPlain(_makeContainer(out_));
 	}
 }
 
-@safe unittest // a container is flattened into its messages
+@safe unittest // acks are sent back for the server message that carried the answer
 {
-	ubyte[] msg1 = [1, 2, 3, 4];
-	ubyte[] msg2 = [5, 6, 7, 8];
-	auto body = new ubyte[8 + 16 + msg1.length + 16 + msg2.length];
-	body[0 .. 4] = [0xDC, 0xF8, 0xF1, 0x73];
-	body[4 .. 8] = [2, 0, 0, 0];
+	import tgng.mtp.rtest: ScriptedTransport, serverMessage;
+	import tgng.mtp.rpc: encodeRpcResult;
+	import std.conv: hexString;
 
-	// Each inner message is msg_id (8), seq_no (4), length (4), body.
-	size_t at = 8;
-	body[at + 12 .. at + 16] = [4, 0, 0, 0];
-	body[at + 16 .. at + 20] = msg1;
-	at += 16 + msg1.length;
-	body[at + 12 .. at + 16] = [4, 0, 0, 0];
-	body[at + 16 .. at + 20] = msg2;
+	auto key = new ubyte[256];
+	foreach (i; 0 .. key.length)
+		key[i] = cast(ubyte) i;
+	auto t = new ScriptedTransport(key);
+	auto conn = new MtpConnection(t, key, t.authKeyId, cast(ubyte[8]) [0, 0, 0, 0, 0, 0, 0, 0], 0);
+	auto query = _hex(hexString!"c4f9186b"); // help.getConfig
+	immutable reqId = conn.send(query);
 
-	ubyte[][] out_;
-	MtpConnection._expand(body, out_);
-	enforce(out_.length == 2, "two messages");
-	enforce(out_[0] == msg1, "first message");
-	enforce(out_[1] == msg2, "second message");
+	immutable serverMsgId = (unixNow() << 32) | 1L;
+	t.push(serverMessage(encodeRpcResult(reqId, _hex(hexString!"1cb5c415")), key,
+		serverMsgId, conn.session.sessionId));
+	auto resp = conn.waitFor(reqId, 5.seconds);
+	enforce(resp.result == _hex(hexString!"1cb5c415"), "rpc_result is delivered");
+
+	auto acks = t.ackBodies();
+	enforce(acks.length == 1, "one msgs_ack was sent");
+	enforce(littleEndianToNative!uint(acks[0][0 .. 4]) == msgsAckId, "msgs_ack constructor");
+	enforce(littleEndianToNative!long(acks[0][8 .. 16]) == serverMsgId, "server msg_id is acked");
 }
 
-@safe unittest // gzip_packed is unpacked and expanded
+@safe unittest // bad_msg code 32 resends with the original msg_id and no duplicate
 {
-	// gzip of [1, 2, 3, 4], produced by `gzip -c`.
-	immutable ubyte[29] packed = cast(immutable ubyte[])
-		hexString!"1f8b08000000000002ff636462660100cdfb3cb604000000";
-	auto body = new ubyte[5 + packed.length];
-	body[0 .. 4] = [0xa1, 0xcf, 0x72, 0x30]; // gzip_packed#3072cfa1
-	body[4] = packed.length;
-	body[5 .. $] = packed[];
+	import tgng.mtp.rtest: ScriptedTransport, serverMessage;
+	import tgng.mtp.rpc: encodeRpcResult;
+	import tgng.mtp.service: encodeBadMsgNotification;
+	import std.conv: hexString;
 
-	ubyte[][] out_;
-	MtpConnection._expand(body, out_);
-	enforce(out_.length == 1, "one unpacked message");
-	enforce(out_[0] == [1, 2, 3, 4], "gzip payload");
+	auto key = new ubyte[256];
+	foreach (i; 0 .. key.length)
+		key[i] = cast(ubyte) (i + 3);
+	auto t = new ScriptedTransport(key);
+	auto conn = new MtpConnection(t, key, t.authKeyId, cast(ubyte[8]) [0, 0, 0, 0, 0, 0, 0, 0], 0);
+	conn.operationTimeout = 5.seconds;
+	auto body = _hex(hexString!"c4f9186b");
+	immutable reqId = conn.send(body);
+
+	immutable badMsgId = (unixNow() << 32) | 1L;
+	t.push(serverMessage(encodeBadMsgNotification(reqId, 1, 32), key,
+		badMsgId, conn.session.sessionId));
+	conn.pump();
+	auto sent = t.sentMessages();
+	enforce(sent.length == 2, "ack and resend were packed into one container");
+	import tgng.mtp.service: isMsgContainer, parseMsgContainer;
+	enforce(isMsgContainer(sent[1].body), "ack and resend share a container");
+	bool resent = false;
+	foreach (inner; parseMsgContainer(sent[1].body))
+		if (inner.messageId == reqId && inner.body == body)
+			resent = true;
+	enforce(resent, "resend keeps the original msg_id and body");
+
+	immutable okMsgId = (unixNow() << 32) | 3L;
+	t.push(serverMessage(encodeRpcResult(reqId, _hex(hexString!"1cb5c415")), key,
+		okMsgId, conn.session.sessionId));
+	auto resp = conn.waitFor(reqId, 5.seconds);
+	enforce(resp.result == _hex(hexString!"1cb5c415"), "resend is answered");
+	enforce(conn.session.counter.contentRelated == 2, "seq_no was corrected and used for the resend");
+}
+
+@safe unittest // duplicate and out-of-window server messages are ignored
+{
+	import tgng.mtp.rtest: ScriptedTransport, serverMessage;
+	import tgng.mtp.rpc: encodeRpcResult;
+	import std.conv: hexString;
+
+	auto key = new ubyte[256];
+	foreach (i; 0 .. key.length)
+		key[i] = cast(ubyte) (i + 7);
+	auto t = new ScriptedTransport(key);
+	auto conn = new MtpConnection(t, key, t.authKeyId, cast(ubyte[8]) [0, 0, 0, 0, 0, 0, 0, 0], 0);
+	immutable reqId = conn.send(_hex(hexString!"c4f9186b"));
+	immutable goodId = (unixNow() << 32) | 5L;
+	immutable oldId = ((unixNow() - 400) << 32) | 5L;
+
+	t.push(serverMessage(encodeRpcResult(reqId, _hex(hexString!"1cb5c415")), key,
+		goodId, conn.session.sessionId));
+	t.push(serverMessage(encodeRpcResult(reqId, _hex(hexString!"1cb5c415")), key,
+		goodId, conn.session.sessionId));
+	t.push(serverMessage(encodeRpcResult(reqId, _hex(hexString!"1cb5c415")), key,
+		oldId, conn.session.sessionId));
+	auto resp = conn.waitFor(reqId, 5.seconds);
+	enforce(resp.result == _hex(hexString!"1cb5c415"), "fresh answer is accepted");
+	auto acks = t.ackBodies();
+	enforce(acks.length == 1, "duplicate and stale messages produce no extra acks");
+}
+
+@safe unittest // server ping yields pong, updates are delivered, reconnect resends
+{
+	import tgng.mtp.rtest: ScriptedTransport, serverMessage;
+	import tgng.mtp.service: encodePing, parsePong;
+	import std.conv: hexString;
+
+	auto key = new ubyte[256];
+	foreach (i; 0 .. key.length)
+		key[i] = cast(ubyte) (i + 11);
+	auto t = new ScriptedTransport(key);
+	auto conn = new MtpConnection(t, key, t.authKeyId, cast(ubyte[8]) [0, 0, 0, 0, 0, 0, 0, 0], 0);
+	conn.send(_hex(hexString!"c4f9186b"));
+
+	immutable pingMsgId = (unixNow() << 32) | 7L;
+	t.push(serverMessage(encodePing(0x11223344L), key, pingMsgId, conn.session.sessionId));
+	conn.pump();
+	auto pongs = t.pongBodies();
+	enforce(pongs.length == 1 && parsePong(pongs[0]).pingId == 0x11223344L,
+		"server ping is answered with pong");
+
+	immutable updateMsgId = (unixNow() << 32) | 9L;
+	auto update = _hex(hexString!"74ae4240");
+	t.push(serverMessage(update, key, updateMsgId, conn.session.sessionId));
+	conn.pump();
+	auto updates = conn.takeUpdates();
+	enforce(updates.length == 1 && updates[0] == update, "update is delivered to the caller");
+
+	auto t2 = new ScriptedTransport(key);
+	conn.reconnect(t2);
+	enforce(t2.sentMessages().length >= 1, "pending request is resent on reconnect");
+	enforce(t2.sentMessages()[0].sessionId == conn.session.sessionId,
+		"reconnect uses the new session id");
 }

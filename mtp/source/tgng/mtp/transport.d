@@ -53,14 +53,26 @@ final class StreamAdapter(T): ConnectionStream
 	void finalize() @blocking { _inner.finalize(); }
 }
 
+/// Optional extension for transports that can wait for data with a deadline.
+interface TimedTransport: DhTransport
+{
+	bool waitForData(Duration timeout) @safe;
+}
+
 /// Handshake transport: send/receive one MTProto message over a framed stream.
-final class HandshakeTransport: DhTransport
+final class HandshakeTransport: TimedTransport
 {
 	private FramedStream _stream;
 
 	this(FramedStream stream)
 	{
 		_stream = stream;
+	}
+
+	bool waitForData(Duration timeout) @safe
+	{
+		enforce(_stream !is null, "HandshakeTransport: closed");
+		return _stream.waitForData(timeout);
 	}
 
 	void send(const(ubyte)[] data) @safe
@@ -92,7 +104,8 @@ FramedStream connectMtproto(string host, ushort port,
 	ObfuscatedTransport obf = ObfuscatedTransport.abridged,
 	FramingKind kind = FramingKind.abridged,
 	short dcId = 0,
-	Duration timeout = Duration.max) @blocking
+	Duration timeout = Duration.max,
+	Duration readTimeout = Duration.max) @blocking
 {
 	ConnectionStream s;
 
@@ -100,12 +113,14 @@ FramedStream connectMtproto(string host, ushort port,
 	{
 		enforce(socksPort != 0, "SOCKS5 port must be set when a proxy host is given");
 		auto proxy = connectTCP(socksHost, socksPort, null, 0, timeout);
+		proxy.readTimeout = readTimeout;
 		auto socks = createSocks5Stream(proxy, host, port, socksUser, socksPass);
 		s = new StreamAdapter!(typeof(socks))(socks);
 	}
 	else
 	{
 		auto tcp = connectTCP(host, port, null, 0, timeout);
+		tcp.readTimeout = readTimeout;
 		s = new StreamAdapter!(typeof(tcp))(tcp);
 	}
 
@@ -120,10 +135,11 @@ HandshakeTransport handshakeTransport(string host, ushort port,
 	ObfuscatedTransport obf = ObfuscatedTransport.abridged,
 	FramingKind kind = FramingKind.intermediate,
 	short dcId = 0,
-	Duration timeout = Duration.max) @blocking
+	Duration timeout = Duration.max,
+	Duration readTimeout = Duration.max) @blocking
 {
-	return new HandshakeTransport(
-		connectMtproto(host, port, socksHost, socksPort, socksUser, socksPass, obf, kind, dcId, timeout));
+	return new HandshakeTransport(connectMtproto(host, port, socksHost, socksPort,
+		socksUser, socksPass, obf, kind, dcId, timeout, readTimeout));
 }
 
 @safe unittest // handshake transport wraps framed messages over in-memory wire

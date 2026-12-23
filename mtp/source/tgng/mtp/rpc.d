@@ -317,16 +317,11 @@ struct RpcQueue
 		if (n.hasSalt)
 			session.salt = n.newSalt;
 
-		foreach (i, ref p; pending)
+		foreach (ref p; pending)
 			if (p.messageId == n.badMsgId)
 			{
-				if (n.errorCode == 32)
-				{
-					p.elapsedMs = resendTimeoutMs;
-					p.attempts = 0;
-				}
-				else
-					pending = pending[0 .. i] ~ pending[i + 1 .. $];
+				p.elapsedMs = resendTimeoutMs;
+				p.attempts = 0;
 				break;
 			}
 	}

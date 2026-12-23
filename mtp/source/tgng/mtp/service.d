@@ -5,6 +5,7 @@ module tgng.mtp.service;
 
 import std.bitmanip: littleEndianToNative, nativeToLittleEndian;
 import std.exception: enforce;
+import std.zlib: uncompress;
 
 /// Raised on malformed service messages.
 class ServiceException: Exception
@@ -19,8 +20,38 @@ enum uint msgContainerId = 0x73f1f8dc;
 enum uint badMsgNotificationId = 0xa7eff811;
 enum uint badServerSaltId = 0xedab447b;
 enum uint pingId = 0x7abe77ec;
+enum uint pingDelayDisconnectId = 0xf3427b8c;
 enum uint pongId = 0x347773c5;
+enum uint msgsAckId = 0x62d6b459;
+enum uint gzipPackedId = 0x3072cfa1;
 enum uint vectorId = 0x1cb5c415;
+
+/// Inflates a gzip or zlib stream; `winbits` 47 auto-detects the header.
+private ubyte[] _gunzip(const(ubyte)[] data) @trusted
+{
+	return cast(ubyte[]) uncompress(data, 0, 47);
+}
+
+/// Unpacks the TL string inside a `gzip_packed#3072cfa1` body.
+ubyte[] gzipPayload(const(ubyte)[] body) @safe
+{
+	enforce!ServiceException(body.length >= 5, "truncated gzip_packed");
+	size_t length;
+	size_t offset;
+	if (body[4] < 0xfe)
+	{
+		length = body[4];
+		offset = 5;
+	}
+	else
+	{
+		enforce!ServiceException(body.length >= 8, "truncated gzip_packed length");
+		length = body[5] | cast(size_t) body[6] << 8 | cast(size_t) body[7] << 16;
+		offset = 8;
+	}
+	enforce!ServiceException(offset + length <= body.length, "truncated gzip_packed data");
+	return _gunzip(body[offset .. offset + length]);
+}
 
 /// One message inside a container.
 struct ContainerMessage

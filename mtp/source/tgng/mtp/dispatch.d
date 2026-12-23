@@ -3,12 +3,14 @@
 /// Reference: `td/mtproto/SessionConnection.cpp` (`check_packet`, message switch).
 module tgng.mtp.dispatch;
 
-import tgng.mtp.rpc: RpcQueue, parseRpcResult, parseRpcError, isRpcResult, isRpcError;
-import tgng.mtp.service: isMsgContainer, parseMsgContainer, ContainerMessage, isBadMsg, parseBadMsg, isPong, parsePong, encodePong, pingId, pongId;
+import tgng.mtp.rpc: RpcError, RpcException, RpcQueue, isRpcResult, isRpcError,
+	parseRpcError, parseRpcResult;
+import tgng.mtp.service: gzipPackedId, gzipPayload, isBadMsg, isMsgContainer,
+	isPong, parseBadMsg, parseMsgContainer, parsePong, encodePong,
+	pingDelayDisconnectId, pingId, pongId, msgsAckId;
 import tgng.mtp.session: msgIdToUnixMs;
 
-import std.array: appender;
-import std.bitmanip: littleEndianToNative, nativeToLittleEndian;
+import std.bitmanip: littleEndianToNative;
 import std.exception: enforce;
 
 /// Raised on unclassifiable incoming messages.
@@ -20,50 +22,81 @@ class DispatchException: Exception
 	}
 }
 
-/// What the router decided about one incoming body.
+/// What the router decided about one incoming plain message.
 struct DispatchResult
 {
 	/// Request answered, if any.
 	long answeredMsgId;
-	/// Acked incoming ids to be sent back.
+	/// Result body of `rpc_result`, before gzip unpacking.
+	ubyte[] result;
+	/// RPC error from `rpc_result` or bare `rpc_error`, when present.
+	RpcError error;
+	/// Incoming ids to be confirmed with `msgs_ack`.
 	long[] acks;
-	/// Bodies to send immediately (pong, corrected requests).
+	/// Service replies to send immediately (pong).
 	ubyte[][] replies;
 	/// Server time learned from a pong, in Unix seconds; 0 when unknown.
 	long serverTime;
+	/// Non-service bodies for the application (updates).
+	ubyte[][] updates;
 }
 
-/// Routes one incoming message body through the RPC queue.
-DispatchResult dispatch(RpcQueue queue, long messageId, const(ubyte)[] body, long nowSeconds) @safe
+/// Routes one incoming message body through the live RPC queue.
+DispatchResult dispatch(ref RpcQueue queue, long messageId, const(ubyte)[] body,
+	long nowSeconds) @safe
 {
 	DispatchResult r;
+	if (body.length < 4)
+		return r;
+	immutable id = littleEndianToNative!uint(body[0 .. 4]);
+
 	if (isMsgContainer(body))
 	{
 		foreach (ref m; parseMsgContainer(body))
 		{
 			auto inner = dispatch(queue, m.messageId, m.body, nowSeconds);
-			r.answeredMsgId = inner.answeredMsgId != 0 ? inner.answeredMsgId : r.answeredMsgId;
+			if (inner.answeredMsgId != 0)
+				r.answeredMsgId = inner.answeredMsgId;
+			if (inner.result.length != 0)
+				r.result = inner.result;
+			if (inner.error !is null)
+				r.error = inner.error;
 			r.acks ~= inner.acks;
 			r.replies ~= inner.replies;
-			r.serverTime = inner.serverTime != 0 ? inner.serverTime : r.serverTime;
+			r.updates ~= inner.updates;
+			if (inner.serverTime != 0)
+				r.serverTime = inner.serverTime;
 		}
 		return r;
 	}
 
+	if (id == gzipPackedId)
+	{
+		auto inner = dispatch(queue, messageId, gzipPayload(body), nowSeconds);
+		if (inner.acks.length == 0)
+			inner.acks ~= messageId;
+		return inner;
+	}
+
+	if (id == msgsAckId)
+		return r;
+
 	if (isRpcResult(body))
 	{
 		auto res = parseRpcResult(body);
+		_dropRequest(queue, res.reqMsgId);
 		r.answeredMsgId = res.reqMsgId;
+		r.result = res.result;
+		if (isRpcError(res.result))
+			r.error = parseRpcError(res.result);
 		r.acks ~= messageId;
 		return r;
 	}
 
 	if (isRpcError(body))
 	{
-		// rpc_error carries req_msg_id right after the constructor.
-		immutable reqId = littleEndianToNative!long(body[4 .. 12]);
-		queue.take(reqId);
-		r.answeredMsgId = reqId;
+		// A bare rpc_error has no req_msg_id; only rpc_result can attribute it.
+		r.error = parseRpcError(body);
 		r.acks ~= messageId;
 		return r;
 	}
@@ -77,29 +110,38 @@ DispatchResult dispatch(RpcQueue queue, long messageId, const(ubyte)[] body, lon
 		return r;
 	}
 
-	if (isPong(body))
-	{
-		immutable p = parsePong(body);
-		r.acks ~= messageId;
-		// ping_id is not wall-clock; the pong's msg_id carries the time.
-		immutable ms = msgIdToUnixMs(messageId);
-		if (ms > 0)
-			r.serverTime = ms / 1000;
-		else
-			r.serverTime = nowSeconds;
-		return r;
-	}
-
-	if (body.length >= 4 && littleEndianToNative!uint(body[0 .. 4]) == pingId)
+	if (id == pingId || id == pingDelayDisconnectId)
 	{
 		enforce!DispatchException(body.length >= 12, "ping is truncated");
-		auto pingIdValue = littleEndianToNative!long(body[4 .. 12]);
+		immutable pingIdValue = littleEndianToNative!long(body[4 .. 12]);
 		r.replies ~= encodePong(messageId, pingIdValue);
 		r.acks ~= messageId;
 		return r;
 	}
 
-	throw new DispatchException("unhandled service or RPC message");
+	if (isPong(body))
+	{
+		r.acks ~= messageId;
+		// ping_id is random; the pong's msg_id carries the server time in seconds.
+		immutable serverTime = msgIdToUnixMs(messageId);
+		if (serverTime > 0)
+			r.serverTime = serverTime;
+		else
+			r.serverTime = nowSeconds;
+		return r;
+	}
+
+	r.updates ~= body.dup;
+	r.acks ~= messageId;
+	return r;
+}
+
+private void _dropRequest(ref RpcQueue queue, long reqMsgId) @safe
+{
+	try
+		queue.take(reqMsgId);
+	catch (RpcException)
+	{}
 }
 
 @safe unittest // a container of one rpc_result is unwrapped and answered
@@ -115,7 +157,9 @@ DispatchResult dispatch(RpcQueue queue, long messageId, const(ubyte)[] body, lon
 	ContainerMessage m = {messageId: 0x1000, seqNo: 1, body: inner};
 	auto r = dispatch(q, 0x1000, encodeMsgContainer([m]), 1_700_000_000L);
 	enforce(r.answeredMsgId == req.messageId, "inner request is answered");
+	enforce(r.result == cast(ubyte[]) "\x02".dup, "result is returned");
 	enforce(r.acks == [0x1000L], "inner message is acked");
+	enforce(q.pending.length == 0, "request is dropped from the live queue");
 }
 
 @safe unittest // a server ping is answered with a pong and acked
@@ -132,7 +176,7 @@ DispatchResult dispatch(RpcQueue queue, long messageId, const(ubyte)[] body, lon
 	enforce(r.acks == [0x2000L], "ping is acked");
 }
 
-@safe unittest // bad_server_salt is applied and acked
+@safe unittest // bad_server_salt is applied to the live queue and acked
 {
 	import tgng.mtp.service: encodeBadServerSalt;
 	import tgng.mtp.session: Session;
@@ -143,12 +187,32 @@ DispatchResult dispatch(RpcQueue queue, long messageId, const(ubyte)[] body, lon
 	auto req = q.push(cast(ubyte[]) "\x03".dup);
 	auto r = dispatch(q, 0x3000, encodeBadServerSalt(req.messageId, 1, 48, 0x777), 1_700_000_000L);
 	enforce(r.acks == [0x3000L], "bad_msg is acked");
-	enforce(q.session.salt == 1, "dispatch copies the queue, so the caller salt is untouched");
+	enforce(q.session.salt == 0x777, "new salt is adopted in the live queue");
 	enforce(q.pending.length == 1, "the request is not dropped for code 48");
+}
 
-	// The salt itself is adopted when the queue is the one being updated.
-	q.applyBadMsg(parseBadMsg(encodeBadServerSalt(req.messageId, 1, 48, 0x777)));
-	enforce(q.session.salt == 0x777, "new salt is adopted");
-	q.applyBadMsg(parseBadMsg(encodeBadServerSalt(req.messageId, 1, 48, 0x888)));
-	enforce(q.session.salt == 0x888, "a later bad_server_salt replaces the salt");
+@safe unittest // a pong's msg_id carries server time in seconds
+{
+	import tgng.mtp.service: encodePong;
+	import tgng.mtp.session: Session;
+
+	RpcQueue q;
+	q.session = Session.random();
+	immutable serverMsgId = (1_700_000_123L << 32) | 1L;
+	auto r = dispatch(q, serverMsgId, encodePong(1, 42), 1_700_000_120L);
+	enforce(r.serverTime == 1_700_000_123L, "server time is taken from msg_id");
+	enforce(r.acks == [serverMsgId], "pong is acked");
+}
+
+@safe unittest // unknown bodies are delivered as updates and acked
+{
+	import std.conv: hexString;
+	import tgng.mtp.session: Session;
+
+	RpcQueue q;
+	q.session = Session.random();
+	auto body = cast(const(ubyte)[]) hexString!"74ae4240"; // updates#74ae4240
+	auto r = dispatch(q, 0x4000, body, 1_700_000_000L);
+	enforce(r.updates.length == 1 && r.updates[0] == body, "update is delivered");
+	enforce(r.acks == [0x4000L], "update is acked");
 }
