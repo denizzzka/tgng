@@ -25,6 +25,9 @@ void main()
         stderr.writeln("integration test skipped: ", envFile, " not found");
         return;
     }
+    auto secretsFile = environment.get("TG_SECRETS_FILE");
+    if (secretsFile.length > 0)
+        loadEnv(secretsFile);
     auto apiId = environment.get("TG_API_ID");
     auto apiHash = environment.get("TG_API_HASH");
     auto phone = environment.get("TG_PHONE");
@@ -101,7 +104,21 @@ void main()
         return;
     }
 
-    client.invoke(encodeAuthSignIn(phone, sentCode.phoneCodeHash, code));
+    try
+        client.invoke(encodeAuthSignIn(phone, sentCode.phoneCodeHash, code));
+    catch (Exception e)
+    {
+        if (e.msg != "SESSION_PASSWORD_NEEDED")
+            throw e;
+        auto cloudPassword = environment.get("TG_PASSWORD");
+        if (cloudPassword.length == 0)
+        {
+            writeln("2FA password needed (set TG_PASSWORD to finish login)");
+            saveState(stateFile, stateKey, client.exportState());
+            return;
+        }
+        client.checkPassword(cloudPassword);
+    }
     client.syncUpdates();
     auto me = decodeFirstUser(client.invoke(encodeUsersGetUsersSelf()));
     saveState(stateFile, stateKey, client.exportState(me.id));

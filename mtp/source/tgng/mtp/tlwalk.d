@@ -122,10 +122,12 @@ struct TlWalker
 	{
 		switch (type)
 		{
-		case "int", "Bool", "true", "false":
+		case "int", "Bool", "false":
 			need(4);
 			pos += 4;
 			return;
+		case "true":
+			return; // flags.N?true carries no wire bytes
 		case "long", "double":
 			need(8);
 			pos += 8;

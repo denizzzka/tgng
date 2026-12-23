@@ -6,9 +6,9 @@
 module tgng.mtp.client;
 
 import tgng.mtp.api: ClientConfig, ExportedAuthorization, UpdatesState,
-	decodeUpdatesState, encodeAuthImportAuthorization, encodeAuthImportBotAuthorization,
-	encodeHelpGetConfig, encodeInitConnection, encodeInvokeWithLayer,
-	encodeUpdatesGetState, invokeWithLayerId, mtprotoLayer;
+	decodeUpdatesState, encodeAccountGetPassword, encodeAuthImportAuthorization,
+	encodeAuthImportBotAuthorization, encodeHelpGetConfig, encodeInitConnection,
+	encodeInvokeWithLayer, encodeUpdatesGetState, invokeWithLayerId, mtprotoLayer;
 import tgng.mtp.connection: ConnectionException, DcMigrationException, MtpConnection;
 import tgng.mtp.dcoptions: DcOption, parseConfig, selectDcOption;
 import tgng.mtp.dh: performHandshake;
@@ -16,6 +16,7 @@ import tgng.mtp.objects: UpdateInfo;
 import tgng.mtp.proxy: MtproxyLink, parseMtproxyLink;
 import tgng.mtp.rpc: RpcError;
 import tgng.mtp.rsa: RsaPublicKey, knownPublicKeys;
+import tgng.mtp.srp: computeCheckPassword, parseAccountPassword;
 import tgng.mtp.state: SessionState;
 import tgng.mtp.transport: connectMtproto, HandshakeTransport;
 import tgng.mtp.updates: UpdateTracker;
@@ -155,6 +156,15 @@ final class MtpClient
 		enforce!ClientException(connected, "MtpClient is not connected");
 		return invoke(encodeAuthImportBotAuthorization(_options.config.apiId,
 			botToken, _options.config.apiHash));
+	}
+
+	/// Completes 2FA via account.getPassword + SRP + auth.checkPassword.
+	ubyte[] checkPassword(string cloudPassword) @blocking
+	{
+		enforce!ClientException(connected, "MtpClient is not connected");
+		auto info = parseAccountPassword(invoke(encodeAccountGetPassword()));
+		enforce!ClientException(info.srpB.length > 0, "2FA password is not set");
+		return invoke(computeCheckPassword(cloudPassword, info));
 	}
 
 	/// Initializes the update tracker with `updates.getState` (call after login).
