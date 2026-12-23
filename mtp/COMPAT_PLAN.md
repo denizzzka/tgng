@@ -115,17 +115,19 @@
 
 ## Этап 5. API-слой и обновления для своего клиента (приоритет 3)
 
-- [ ] Авторизация пользователя: `auth.sendCode`, `auth.signIn`, 2FA, `auth.loginToken`,
-  `auth.exportAuthorization`/`importAuthorization` в реальном потоке миграции DC
-  (сейчас только кодеки в `api.d`), `floodWaitSeconds` с паузой и повтором.
-- [ ] Машина состояний обновлений: `updates.getState`, `updates.getDifference`,
-  `updates.channelDifference`, `updatesTooLong`, хранение `pts`/`seq`,
-  доставка обновлений приложению. Декодеры и схема на 1369 конструкторов уже есть
-  (`api.d:334-406`, `objects.d`, `schema.d`, `tlwalk.d`).
+- [x] Авторизация: кодеки `auth.sendCode`/`signIn`, `account.getPassword`,
+  `auth.checkPassword` (SRP), `auth.exportLoginToken`/`importLoginToken` (QR);
+  `MtpConnection.exportAuthorization`/`importAuthorization`, `DcMigrationException`
+  с `targetDc` при `*_MIGRATE_x` и повтор при `FLOOD_WAIT_x` (`invoke(..., true)`).
+  Вычисление SRP и ввод кода - ответственность приложения.
+- [x] `updates.d`: `UpdateTracker` ведёт `pts`/`qts`/`date`/`seq` и `pts` каналов,
+  разбирает `updates`/`updateShort`/`updatesTooLong`, `updates.Difference*`
+  и `updates.ChannelDifference*`, отдаёт декодированные события через `takeEvents()`.
 - [ ] Связать `client-api` (сгенерированные типы/функции) с рантаймом `mtp`, чтобы приложение
   не писало TL-кодеки вручную.
-- [ ] Живой прогон с реальными кредами и номером/ботом: сейчас заблокирован по
-  `PLAN.md:167-171` (`PHONE_CODE_INVALID`, нет токена бота).
+- [ ] Живой прогон полного входа с реальным номером/кодом или бот-токеном:
+  заблокирован по `PLAN.md:167-171` (нет кода/токена). Живые проверки handshake,
+  `help.getConfig`, `auth.sendCode`, миграции DC и bind временного ключа прошли.
 
 ## Этап 6. Публичный интерфейс для своего клиента
 

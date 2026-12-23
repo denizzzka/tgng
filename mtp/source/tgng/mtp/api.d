@@ -40,6 +40,11 @@ struct ClientConfig
 enum uint helpGetConfigId = 0xC4F9186B;
 enum uint configId = 0xCC1A241E;
 enum uint authBindTempAuthKeyId = 0xCDD42A05;
+enum uint accountGetPasswordId = 0x548A30F5;
+enum uint authCheckPasswordId = 0xD18B4D16;
+enum uint inputCheckPasswordSrpId = 0xD27FF082;
+enum uint authExportLoginTokenId = 0xB7E085FE;
+enum uint authImportLoginTokenId = 0x95AC5CE4;
 enum uint initConnectionId = 0xC1CD5EA9;
 enum uint inputClientProxyId = 0x75588B3F;
 enum uint invokeWithLayerId = 0xDA9B0D0D;
@@ -102,6 +107,50 @@ ubyte[] encodeHelpGetConfig() @safe
 {
 	auto w = TlWriter();
 	w.putConstructor(helpGetConfigId);
+	return w.data;
+}
+
+/// `account.getPassword#548a30f5 = account.Password`.
+ubyte[] encodeAccountGetPassword() @safe
+{
+	auto w = TlWriter();
+	w.putConstructor(accountGetPasswordId);
+	return w.data;
+}
+
+/// `auth.checkPassword#d18b4d16 password:InputCheckPasswordSRP = auth.Authorization`.
+ubyte[] encodeAuthCheckPassword(ulong srpId, const(ubyte)[] a, const(ubyte)[] m1) @safe
+{
+	auto w = TlWriter();
+	w.putConstructor(authCheckPasswordId);
+	w.putConstructor(inputCheckPasswordSrpId);
+	w.putLong(srpId);
+	w.putBytes(a);
+	w.putBytes(m1);
+	return w.data;
+}
+
+/// `auth.exportLoginToken#b7e085fe api_id:int api_hash:string except_ids:Vector<long>`.
+ubyte[] encodeAuthExportLoginToken(int apiId, string apiHash,
+	const(long)[] exceptIds = null) @safe
+{
+	auto w = TlWriter();
+	w.putConstructor(authExportLoginTokenId);
+	w.putInt(apiId);
+	w.putBytes(cast(const(ubyte)[]) apiHash);
+	w.putConstructor(vectorId);
+	w.putInt(cast(int) exceptIds.length);
+	foreach (id; exceptIds)
+		w.putLong(cast(ulong) id);
+	return w.data;
+}
+
+/// `auth.importLoginToken#95ac5ce4 token:bytes = auth.LoginToken`.
+ubyte[] encodeAuthImportLoginToken(const(ubyte)[] token) @safe
+{
+	auto w = TlWriter();
+	w.putConstructor(authImportLoginTokenId);
+	w.putBytes(token);
 	return w.data;
 }
 
@@ -764,6 +813,31 @@ bool isAuthAuthorization(const(ubyte)[] body) @safe pure nothrow
 	cfg.proxy = ClientProxy("127.0.0.1", 9050);
 	auto body = encodeInitConnection(cfg, encodeHelpGetConfig());
 	enforce(body[4 .. 8].uintAt == 1, "only proxy flag is set");
+}
+
+@safe unittest // 2FA and QR login encoders
+{
+	auto pwd = encodeAccountGetPassword();
+	enforce(pwd.length == 4 && pwd[0 .. 4].uintAt == accountGetPasswordId,
+		"account.getPassword");
+	auto check = encodeAuthCheckPassword(77, cast(const(ubyte)[]) "A", cast(const(ubyte)[]) "M1");
+	auto r = TlReader(check);
+	enforce(r.readConstructor() == authCheckPasswordId, "auth.checkPassword");
+	enforce(r.readConstructor() == inputCheckPasswordSrpId, "InputCheckPasswordSRP");
+	enforce(r.readLong() == 77, "srp_id");
+	enforce(_asString(r.readBytes()) == "A" && _asString(r.readBytes()) == "M1", "A and M1");
+
+	auto exp = encodeAuthExportLoginToken(2040, "hash", [1L, 2L]);
+	auto re = TlReader(exp);
+	enforce(re.readConstructor() == authExportLoginTokenId, "auth.exportLoginToken");
+	enforce(re.readInt() == 2040 && _asString(re.readBytes()) == "hash", "api credentials");
+	enforce(re.readConstructor() == vectorId && re.readInt() == 2, "except_ids");
+	enforce(re.readLong() == 1 && re.readLong() == 2, "except ids");
+
+	auto imp = encodeAuthImportLoginToken(cast(const(ubyte)[]) "tok");
+	auto ri = TlReader(imp);
+	enforce(ri.readConstructor() == authImportLoginTokenId, "auth.importLoginToken");
+	enforce(_asString(ri.readBytes()) == "tok", "token");
 }
 
 @safe unittest // auth.sendCode carries phone, api id and hash with empty settings

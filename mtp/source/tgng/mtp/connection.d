@@ -4,13 +4,14 @@
 /// messages and update delivery. `invoke` remains a convenience wrapper.
 module tgng.mtp.connection;
 
-import tgng.mtp.api: encodeAuthBindTempAuthKey;
+import tgng.mtp.api: decodeExportedAuthorization, encodeAuthBindTempAuthKey,
+	encodeAuthExportAuthorization, encodeAuthImportAuthorization;
 import tgng.mtp.container: PlainMessage, authKeyIdOf, decryptMessage, encryptMessage,
 	encryptMessageV1;
 import tgng.mtp.dh: DhTransport;
 import tgng.mtp.dispatch: dispatch;
 import tgng.mtp.rpc: IncomingFilter, RpcError, RpcQueue, encodeMsgsAck,
-	parseRpcError, parseRpcResult, isRpcResult, isRpcError;
+	floodWaitSeconds, migrationDc, parseRpcResult, isRpcResult;
 import tgng.mtp.service: ContainerMessage, encodeBindAuthKeyInner, encodeMsgContainer,
 	encodePingDelayDisconnect, gzipPackedId, gzipPayload, msgsAckId;
 import tgng.mtp.session: Session, unixNow;
@@ -21,6 +22,7 @@ import core.time: Duration, MonoTime, msecs, seconds;
 import std.algorithm: min;
 import std.bitmanip: littleEndianToNative, nativeToLittleEndian;
 import std.exception: enforce;
+import vibe.core.core: sleep;
 
 /// Raised when the session cannot get an answer.
 class ConnectionException: Exception
@@ -28,6 +30,19 @@ class ConnectionException: Exception
 	this(string msg, string file = __FILE__, size_t line = __LINE__) @safe pure nothrow
 	{
 		super(msg, file, line);
+	}
+}
+
+/// Raised when the server requests migration to another DC.
+class DcMigrationException: RpcError
+{
+	int targetDc;
+
+	this(int targetDc, string text, string file = __FILE__, size_t line = __LINE__)
+		@safe pure nothrow
+	{
+		this.targetDc = targetDc;
+		super(400, text, file, line);
 	}
 }
 
@@ -147,16 +162,41 @@ final class MtpConnection
 	}
 
 	/// Sends one query and waits for its answer; used by simple callers.
-	ubyte[] invoke(const(ubyte)[] query) @safe
+	/// With `retryFloodWait`, waits and repeats on FLOOD_WAIT_x up to `maxFloodWait`.
+	ubyte[] invoke(const(ubyte)[] query, bool retryFloodWait = false,
+		int maxFloodWait = 60) @safe
 	{
-		immutable id = send(query);
-		auto resp = waitFor(id, _operationTimeout);
-		if (resp.error !is null)
-			throw resp.error;
-		if (resp.result.length >= 4
-			&& littleEndianToNative!uint(resp.result[0 .. 4]) == gzipPackedId)
-			return gzipPayload(resp.result);
-		return resp.result;
+		while (true)
+		{
+			immutable id = send(query);
+			auto resp = waitFor(id, _operationTimeout);
+			if (resp.error !is null)
+			{
+				immutable wait = floodWaitSeconds(resp.error.text);
+				if (retryFloodWait && wait > 0 && wait <= maxFloodWait)
+				{
+					sleep(wait.seconds);
+					continue;
+				}
+				throw resp.error;
+			}
+			if (resp.result.length >= 4
+				&& littleEndianToNative!uint(resp.result[0 .. 4]) == gzipPackedId)
+				return gzipPayload(resp.result);
+			return resp.result;
+		}
+	}
+
+	/// Exports authorization for migrating to `dcId`.
+	auto exportAuthorization(int dcId) @safe
+	{
+		return decodeExportedAuthorization(invoke(encodeAuthExportAuthorization(dcId)));
+	}
+
+	/// Imports an authorization exported from another DC.
+	ubyte[] importAuthorization(long id, const(ubyte)[] bytes) @safe
+	{
+		return invoke(encodeAuthImportAuthorization(id, bytes));
 	}
 
 	/// Waits until the answer to `messageId` arrives, driving timers while waiting.
@@ -168,7 +208,8 @@ final class MtpConnection
 			_responses.remove(messageId);
 			return resp;
 		}
-		auto deadline = MonoTime.currTime + timeout;
+		auto deadline = timeout == Duration.max
+			? MonoTime.max : MonoTime.currTime + timeout;
 		while (true)
 		{
 			enforce!ConnectionException(!_closed, "connection is closed");
@@ -176,16 +217,28 @@ final class MtpConnection
 			enforce!ConnectionException(remaining > Duration.zero,
 				"no rpc_result for the query");
 			pump(min(remaining, _readTimeout));
+			Response resp;
+			bool found;
 			if (auto p = 0L in _responses)
 			{
-				auto resp = *p;
+				resp = *p;
 				_responses.remove(0L);
-				return resp;
+				found = true;
 			}
-			if (auto p = messageId in _responses)
+			else if (auto p = messageId in _responses)
 			{
-				auto resp = *p;
+				resp = *p;
 				_responses.remove(messageId);
+				found = true;
+			}
+			if (found)
+			{
+				if (resp.error !is null)
+				{
+					immutable target = migrationDc(resp.error.text);
+					if (target > 0)
+						throw new DcMigrationException(target, resp.error.text);
+				}
 				return resp;
 			}
 		}
@@ -363,6 +416,33 @@ final class MtpConnection
 		else if (out_.length > 1)
 			_sendPlain(_makeContainer(out_));
 	}
+}
+
+@safe unittest // migration errors raise DcMigrationException with the target DC
+{
+	import tgng.mtp.rtest: ScriptedTransport, serverMessage;
+	import tgng.mtp.rpc: encodeRpcError, encodeRpcResult;
+	import tgng.mtp.tl: TlWriter;
+	import std.conv: hexString;
+
+	auto key = new ubyte[256];
+	foreach (i; 0 .. key.length)
+		key[i] = cast(ubyte) (i + 17);
+	auto t = new ScriptedTransport(key);
+	auto conn = new MtpConnection(t, key, t.authKeyId, cast(ubyte[8]) [0, 0, 0, 0, 0, 0, 0, 0], 0);
+	auto w = TlWriter();
+	w.putConstructor(0x5e002502); // auth.sentCode stub
+	auto query = w.data();
+	immutable id = conn.send(query);
+	auto err = encodeRpcResult(id, encodeRpcError(400, "PHONE_MIGRATE_1"));
+	t.push(serverMessage(err, key, (unixNow() << 32) | 1L, conn.session.sessionId));
+
+	int target;
+	try
+		conn.waitFor(id);
+	catch (DcMigrationException e)
+		target = e.targetDc;
+	enforce(target == 1, "migration target DC is extracted");
 }
 
 @safe unittest // bindAuthKey sends auth.bindTempAuthKey with the inner key encrypted
