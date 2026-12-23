@@ -24,6 +24,13 @@ enum uint pingDelayDisconnectId = 0xf3427b8c;
 enum uint pongId = 0x347773c5;
 enum uint msgsAckId = 0x62d6b459;
 enum uint gzipPackedId = 0x3072cfa1;
+enum uint destroyAuthKeyId = 0xd1435160;
+enum uint destroyAuthKeyOkId = 0xf660e1d4;
+enum uint destroyAuthKeyNoneId = 0x0a9f2259;
+enum uint destroyAuthKeyFailId = 0xea109b13;
+enum uint getFutureSaltsId = 0xb921bd04;
+enum uint futureSaltsId = 0xae500895;
+enum uint futureSaltId = 0x0949d9dc;
 
 /// Inflates a gzip or zlib stream; `winbits` 47 auto-detects the header.
 private ubyte[] _gunzip(const(ubyte)[] data) @trusted
@@ -224,6 +231,66 @@ Pong parsePong(const(ubyte)[] body) @safe
 	return v;
 }
 
+/// `destroy_auth_key#d1435160 = DestroyAuthKeyRes`.
+ubyte[] encodeDestroyAuthKey() @safe
+{
+	return nativeToLittleEndian(destroyAuthKeyId)[0 .. 4].dup;
+}
+
+/// `get_future_salts#b921bd04 num:int = FutureSalts`.
+ubyte[] encodeGetFutureSalts(int num) @safe
+{
+	auto buf = new ubyte[8];
+	buf[0 .. 4] = nativeToLittleEndian(getFutureSaltsId)[];
+	buf[4 .. 8] = nativeToLittleEndian(num)[];
+	return buf;
+}
+
+/// One `future_salt#0949d9dc`.
+struct FutureSalt
+{
+	int validSince;
+	int validUntil;
+	long salt;
+}
+
+/// Decoded `future_salts#ae500895`.
+struct FutureSalts
+{
+	long reqMsgId;
+	int now;
+	FutureSalt[] salts;
+}
+
+/// Parses `future_salts#ae500895 req_msg_id:long now:int salts:vector<future_salt>`.
+FutureSalts parseFutureSalts(const(ubyte)[] body) @safe
+{
+	enforce!ServiceException(body.length >= 20, "future_salts is truncated");
+	enforce!ServiceException(littleEndianToNative!uint(body[0 .. 4]) == futureSaltsId,
+		"not a future_salts");
+	FutureSalts r;
+	ubyte[8] reqId = body[4 .. 12];
+	ubyte[4] nowBytes = body[12 .. 16];
+	r.reqMsgId = littleEndianToNative!long(reqId);
+	r.now = littleEndianToNative!int(nowBytes);
+	immutable count = littleEndianToNative!int(body[16 .. 20]);
+	enforce!ServiceException(count >= 0 && body.length == 20 + 20 * cast(size_t) count,
+		"future_salts vector is malformed");
+	foreach (i; 0 .. count)
+	{
+		size_t off = 20 + 20 * cast(size_t) i;
+		ubyte[4] saltCtor = body[off .. off + 4];
+		enforce!ServiceException(littleEndianToNative!uint(saltCtor)
+			== futureSaltId, "not a future_salt");
+		ubyte[4] since = body[off + 4 .. off + 8];
+		ubyte[4] until = body[off + 8 .. off + 12];
+		ubyte[8] salt = body[off + 12 .. off + 20];
+		r.salts ~= FutureSalt(littleEndianToNative!int(since),
+			littleEndianToNative!int(until), littleEndianToNative!long(salt));
+	}
+	return r;
+}
+
 /// Serialises `pong`.
 ubyte[] encodePong(long messageId, long pingId) @safe
 {
@@ -232,6 +299,32 @@ ubyte[] encodePong(long messageId, long pingId) @safe
 	buf[4 .. 12] = nativeToLittleEndian(messageId)[];
 	buf[12 .. 20] = nativeToLittleEndian(pingId)[];
 	return buf;
+}
+
+@safe unittest // destroy_auth_key and get_future_salts wire layout
+{
+	auto d = encodeDestroyAuthKey();
+	enforce(d == cast(ubyte[]) [0x60, 0x51, 0x43, 0xd1], "destroy_auth_key constructor");
+	auto g = encodeGetFutureSalts(4);
+	enforce(g.length == 8 && littleEndianToNative!uint(g[0 .. 4]) == getFutureSaltsId,
+		"get_future_salts id");
+	enforce(g[4] == 4, "get_future_salts num");
+}
+
+@safe unittest // future_salts parsing with a bare vector of future_salt
+{
+	auto buf = new ubyte[20 + 20];
+	buf[0 .. 4] = nativeToLittleEndian(futureSaltsId)[];
+	buf[4 .. 12] = nativeToLittleEndian(0x1122334455667788L)[];
+	buf[12 .. 16] = nativeToLittleEndian(1_700_000_000)[];
+	buf[16 .. 20] = nativeToLittleEndian(1)[];
+	buf[20 .. 24] = nativeToLittleEndian(futureSaltId)[];
+	buf[24 .. 28] = nativeToLittleEndian(1_700_000_000)[];
+	buf[28 .. 32] = nativeToLittleEndian(1_700_000_600)[];
+	buf[32 .. 40] = nativeToLittleEndian(0xabcdef0123456789L)[];
+	auto r = parseFutureSalts(buf);
+	enforce(r.reqMsgId == 0x1122334455667788L && r.now == 1_700_000_000, "header");
+	enforce(r.salts.length == 1 && r.salts[0].salt == 0xabcdef0123456789L, "salt");
 }
 
 @safe unittest // container round trip

@@ -262,6 +262,11 @@ final class MtpConnection
 				_queue.session.counter.syncTime(cast(int) r.serverTime);
 			}
 			_updates ~= r.updates;
+			if (r.keyDestroyed)
+			{
+				_authKey = null;
+				_closed = true;
+			}
 			if (r.answeredMsgId != 0 || r.error !is null)
 				_responses[r.answeredMsgId] = Response(r.answeredMsgId, r.result, r.error);
 		}
@@ -340,6 +345,24 @@ final class MtpConnection
 		else if (out_.length > 1)
 			_sendPlain(_makeContainer(out_));
 	}
+}
+
+@safe unittest // destroy_auth_key_ok closes the session
+{
+	import tgng.mtp.rtest: ScriptedTransport, serverMessage;
+	import tgng.mtp.service: destroyAuthKeyOkId;
+	import std.conv: hexString;
+
+	auto key = new ubyte[256];
+	foreach (i; 0 .. key.length)
+		key[i] = cast(ubyte) (i + 9);
+	auto t = new ScriptedTransport(key);
+	auto conn = new MtpConnection(t, key, t.authKeyId, cast(ubyte[8]) [0, 0, 0, 0, 0, 0, 0, 0], 0);
+	conn.send(_hex(hexString!"c4f9186b"));
+	auto body = _hex(hexString!"d4e160f6"); // destroy_auth_key_ok#f660e1d4
+	t.push(serverMessage(body, key, (unixNow() << 32) | 1L, conn.session.sessionId));
+	conn.pump();
+	enforce(conn.closed, "session is closed after key destruction");
 }
 
 @safe unittest // exported state resumes a session without a DH handshake

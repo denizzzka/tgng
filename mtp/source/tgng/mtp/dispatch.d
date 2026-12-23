@@ -5,9 +5,10 @@ module tgng.mtp.dispatch;
 
 import tgng.mtp.rpc: RpcError, RpcException, RpcQueue, isRpcResult, isRpcError,
 	parseRpcError, parseRpcResult;
-import tgng.mtp.service: gzipPackedId, gzipPayload, isBadMsg, isMsgContainer,
-	isPong, parseBadMsg, parseMsgContainer, parsePong, encodePong,
-	pingDelayDisconnectId, pingId, pongId, msgsAckId;
+import tgng.mtp.service: FutureSalts, destroyAuthKeyOkId, destroyAuthKeyNoneId,
+	destroyAuthKeyFailId, futureSaltsId, gzipPackedId, gzipPayload, isBadMsg,
+	isMsgContainer, isPong, parseBadMsg, parseFutureSalts, parseMsgContainer,
+	parsePong, encodePong, pingDelayDisconnectId, pingId, pongId, msgsAckId;
 import tgng.mtp.session: msgIdToUnixMs;
 
 import std.bitmanip: littleEndianToNative;
@@ -35,8 +36,12 @@ struct DispatchResult
 	long[] acks;
 	/// Service replies to send immediately (pong).
 	ubyte[][] replies;
-	/// Server time learned from a pong, in Unix seconds; 0 when unknown.
+	/// Server time learned from a pong or future_salts, in Unix seconds; 0 when unknown.
 	long serverTime;
+	/// Future salts returned by the server, when received.
+	FutureSalts futureSalts;
+	/// Server confirmed destruction of the current auth key.
+	bool keyDestroyed;
 	/// Non-service bodies for the application (updates).
 	ubyte[][] updates;
 }
@@ -64,6 +69,9 @@ DispatchResult dispatch(ref RpcQueue queue, long messageId, const(ubyte)[] body,
 			r.acks ~= inner.acks;
 			r.replies ~= inner.replies;
 			r.updates ~= inner.updates;
+			r.keyDestroyed = r.keyDestroyed || inner.keyDestroyed;
+			if (inner.futureSalts.reqMsgId != 0)
+				r.futureSalts = inner.futureSalts;
 			if (inner.serverTime != 0)
 				r.serverTime = inner.serverTime;
 		}
@@ -80,6 +88,24 @@ DispatchResult dispatch(ref RpcQueue queue, long messageId, const(ubyte)[] body,
 
 	if (id == msgsAckId)
 		return r;
+
+	if (id == destroyAuthKeyOkId || id == destroyAuthKeyNoneId
+		|| id == destroyAuthKeyFailId)
+	{
+		r.keyDestroyed = true;
+		r.acks ~= messageId;
+		return r;
+	}
+
+	if (id == futureSaltsId)
+	{
+		auto salts = parseFutureSalts(body);
+		r.futureSalts = salts;
+		if (salts.now > 0)
+			r.serverTime = salts.now;
+		r.acks ~= messageId;
+		return r;
+	}
 
 	if (id == newSessionCreatedId)
 	{
@@ -213,6 +239,41 @@ private void _dropRequest(ref RpcQueue queue, long reqMsgId) @safe
 	auto r = dispatch(q, serverMsgId, encodePong(1, 42), 1_700_000_120L);
 	enforce(r.serverTime == 1_700_000_123L, "server time is taken from msg_id");
 	enforce(r.acks == [serverMsgId], "pong is acked");
+}
+
+@safe unittest // destroy_auth_key_ok marks the key destroyed
+{
+	import std.bitmanip: nativeToLittleEndian;
+	import tgng.mtp.service: destroyAuthKeyOkId;
+	import tgng.mtp.session: Session;
+
+	RpcQueue q;
+	q.session = Session.random();
+	auto body = nativeToLittleEndian(destroyAuthKeyOkId)[0 .. 4].dup;
+	auto r = dispatch(q, 0x6000, body, 1_700_000_000L);
+	enforce(r.keyDestroyed, "key destruction is reported");
+	enforce(r.acks == [0x6000L], "destroy response is acked");
+}
+
+@safe unittest // future_salts reports server time and salts
+{
+	import std.bitmanip: nativeToLittleEndian;
+	import tgng.mtp.service: futureSaltsId, futureSaltId;
+	import tgng.mtp.session: Session;
+
+	RpcQueue q;
+	q.session = Session.random();
+	auto body = new ubyte[40];
+	body[0 .. 4] = nativeToLittleEndian(futureSaltsId)[];
+	body[4 .. 12] = nativeToLittleEndian(0x1000L)[];
+	body[12 .. 16] = nativeToLittleEndian(1_700_000_050)[];
+	body[16 .. 20] = nativeToLittleEndian(1)[];
+	body[20 .. 24] = nativeToLittleEndian(futureSaltId)[];
+	body[32 .. 40] = nativeToLittleEndian(0x1234L)[];
+	auto r = dispatch(q, 0x7000, body, 1_700_000_000L);
+	enforce(r.serverTime == 1_700_000_050, "future_salts syncs time");
+	enforce(r.futureSalts.salts.length == 1 && r.futureSalts.salts[0].salt == 0x1234,
+		"future salts are parsed");
 }
 
 @safe unittest // new_session_created adopts the fresh server salt
