@@ -62,6 +62,8 @@ struct DhResult
 	ubyte[8] serverSalt;
 	/// `server_time - local_time` at the moment of the handshake, seconds.
 	int timeOffset;
+	/// Lifetime in seconds for a temporary auth key, 0 for a permanent key.
+	int expiresIn;
 }
 
 /// The 2048-bit prime from the spec; accepted without primality checks.
@@ -105,10 +107,21 @@ private struct Attempt
 
 /// Runs the full DH handshake over `transport` and returns the auth key.
 ///
-/// Retries with a fresh `b` when the server answers `dh_gen_retry`.
-DhResult performHandshake(DhTransport transport, RsaPublicKey serverKey, int dcId) @safe
+/// Handshake with one known RSA public key.
+DhResult performHandshake(DhTransport transport, RsaPublicKey serverKey, int dcId,
+	int expiresIn = 0) @safe
+{
+	return performHandshake(transport, [serverKey], dcId, expiresIn);
+}
+
+/// Handshake selecting the matching RSA key from `resPQ.fingerprints`.
+/// `expiresIn > 0` requests a temporary auth key (`p_q_inner_data_temp_dc`).
+DhResult performHandshake(DhTransport transport, RsaPublicKey[] serverKeys, int dcId,
+	int expiresIn = 0) @safe
 {
 	enforce!DhException(dcId > 0, "DC id must be positive");
+	enforce!DhException(serverKeys.length > 0, "no RSA public keys configured");
+	enforce!DhException(expiresIn >= 0, "negative key lifetime");
 
 	auto attempt = Attempt();
 	attempt.retryId = 0;
@@ -125,25 +138,38 @@ DhResult performHandshake(DhTransport transport, RsaPublicKey serverKey, int dcI
 	enforce!DhException(resPq.nonce == nonce, "resPQ: nonce mismatch");
 	attempt.serverNonce = resPq.serverNonce;
 
-	auto fingerprint = serverKey.fingerprint();
 	enforce!DhException(resPq.fingerprints.length > 0, "resPQ: no public keys");
+	RsaPublicKey serverKey;
 	bool found;
 	foreach (f; resPq.fingerprints)
-		if (f == fingerprint)
-			found = true;
+	{
+		foreach (ref key; serverKeys)
+			if (key.fingerprint() == f)
+			{
+				serverKey = key;
+				found = true;
+				break;
+			}
+		if (found)
+			break;
+	}
 	enforce!DhException(found, "resPQ: server public key fingerprint is unknown");
+	immutable fingerprint = serverKey.fingerprint();
 
 	auto pq = factorizePq(resPq.pq);
 
-	// p_q_inner_data_dc -> RSA_PAD -> req_DH_params
+	// p_q_inner_data(_temp)_dc -> RSA_PAD -> req_DH_params
 	ubyte[32] newNonce = void;
 	randomBytes(newNonce[]);
 	attempt.newNonce = newNonce;
 
 	// Test DCs live in a separate id space.
 	int dc = dcId;
-	auto inner = encodePQInnerDataDc(resPq.pq, toBigEndian(pq.p), toBigEndian(pq.q),
-		nonce, resPq.serverNonce, newNonce, dc);
+	auto inner = expiresIn > 0
+		? encodePQInnerDataTempDc(resPq.pq, toBigEndian(pq.p), toBigEndian(pq.q),
+			nonce, resPq.serverNonce, newNonce, dc, expiresIn)
+		: encodePQInnerDataDc(resPq.pq, toBigEndian(pq.p), toBigEndian(pq.q),
+			nonce, resPq.serverNonce, newNonce, dc);
 	auto encrypted = serverKey.encrypt(inner);
 	transport.send(wrapUnencrypted(encodeReqDhParams(nonce, resPq.serverNonce, toBigEndian(pq.p),
 		toBigEndian(pq.q), fingerprint, encrypted), counter.nextMsgId()));
@@ -165,7 +191,11 @@ DhResult performHandshake(DhTransport transport, RsaPublicKey serverKey, int dcI
 	// The TL layer keeps only the real bytes; the length itself is aligned.
 	attempt.dhPrime = innerData.dhPrime.dup;
 	attempt.g = innerData.g;
-	attempt.gA = innerData.gA.dup;
+	// Some DC responses omit leading zero bytes of g_a.
+	enforce!DhException(innerData.gA.length <= 256, "g_a: too long");
+	ubyte[256] gA = 0;
+	gA[256 - innerData.gA.length .. 256] = innerData.gA[];
+	attempt.gA = gA.dup;
 	attempt.serverTime = innerData.serverTime;
 	validateDhParams(attempt.dhPrime, attempt.g, attempt.gA);
 
@@ -189,7 +219,7 @@ DhResult performHandshake(DhTransport transport, RsaPublicKey serverKey, int dcI
 		if (gen.id == dhGenOkId)
 		{
 			checkNonceHash(gen.newNonceHash, newNonce, 1, authKeyAuxHash);
-			return finish(attempt, authKey);
+			return finish(attempt, authKey, expiresIn);
 		}
 		if (gen.id == dhGenRetryId)
 		{
@@ -295,10 +325,11 @@ private ubyte[] computeAuthKey(const(ubyte)[] gA, const(ubyte)[] exponent,
 }
 
 /// Builds the final result from a verified `dh_gen_ok`.
-private DhResult finish(ref Attempt a, ubyte[] authKey) @safe
+private DhResult finish(ref Attempt a, ubyte[] authKey, int expiresIn) @safe
 {
 	DhResult r;
 	r.authKey = authKey;
+	r.expiresIn = expiresIn;
 	auto digest = sha1(authKey);
 	ulong id = 0;
 	foreach (i; 0 .. 8)

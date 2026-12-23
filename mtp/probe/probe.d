@@ -4,7 +4,7 @@ import tgng.mtp.transport: connectMtproto, HandshakeTransport;
 import tgng.mtp.obfuscated: ObfuscatedTransport;
 import tgng.mtp.framing: FramingKind;
 import tgng.mtp.dh: DhTransport, DhResult, performHandshake;
-import tgng.mtp.rsa: RsaPublicKey, testPem;
+import tgng.mtp.rsa: RsaPublicKey, knownPublicKeys, testPem;
 import tgng.mtp.api: ClientConfig, decodeAuthSentCode, encodeAuthImportBotAuthorization,
 	encodeAuthSendCode, encodeAuthSignIn, encodeHelpGetConfig, encodeInitConnection,
 	encodeInvokeWithLayer, isAuthAuthorization, mtprotoLayer, uintAt;
@@ -14,6 +14,7 @@ import testcreds: testApiHash, testApiId;
 import core.time: seconds;
 import std.conv: to;
 import std.format: format;
+import std.process: environment;
 import std.stdio: File;
 
 /// Logs every MTProto message the handshake and the session exchange.
@@ -73,8 +74,25 @@ void main()
 		auto config = conn.invoke(query);
 		say(format("config %d bytes, constructor %08x", config.length, config[0 .. 4].uintAt));
 
+		if (environment.get("MTP_TEMP_KEY").length > 0)
+		{
+			auto tempFramed = connectMtproto("149.154.175.10", 443, "127.0.0.1", 9050,
+				null, null, ObfuscatedTransport.intermediate, FramingKind.intermediate,
+				10001, 15.seconds);
+			auto tempTransport = new LoggingTransport(new HandshakeTransport(tempFramed), log);
+			auto temp = performHandshake(tempTransport, knownPublicKeys(), 10001, 3600);
+			say(format("tempAuthKeyId=%d expiresIn=%d", temp.authKeyId, temp.expiresIn));
+			auto tempConn = new MtpConnection(tempTransport, temp.authKey,
+				cast(long) temp.authKeyId, temp.serverSalt, temp.timeOffset);
+			import tgng.mtp.session: unixNow;
+			immutable bindId = tempConn.bindAuthKey(result.authKey,
+				cast(long) result.authKeyId, 0x1122334455667788UL,
+				cast(int) unixNow() + 3600);
+			auto bindResult = tempConn.waitFor(bindId, 15.seconds);
+			say(format("bind ok, error=%s", bindResult.error !is null ? bindResult.error.text : "none"));
+		}
+
 		// A bot token avoids the phone code entirely; without it, try sendCode.
-		import std.process: environment;
 		auto token = environment.get("MTP_BOT_TOKEN");
 		ubyte[] authBody;
 		if (token.length > 0)

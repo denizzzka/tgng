@@ -39,6 +39,7 @@ struct ClientConfig
 
 enum uint helpGetConfigId = 0xC4F9186B;
 enum uint configId = 0xCC1A241E;
+enum uint authBindTempAuthKeyId = 0xCDD42A05;
 enum uint initConnectionId = 0xC1CD5EA9;
 enum uint inputClientProxyId = 0x75588B3F;
 enum uint invokeWithLayerId = 0xDA9B0D0D;
@@ -101,6 +102,20 @@ ubyte[] encodeHelpGetConfig() @safe
 {
 	auto w = TlWriter();
 	w.putConstructor(helpGetConfigId);
+	return w.data;
+}
+
+/// `auth.bindTempAuthKey#cdd42a05 perm_auth_key_id:long nonce:long
+/// expires_at:int encrypted_message:bytes = Bool`.
+ubyte[] encodeAuthBindTempAuthKey(long permAuthKeyId, ulong nonce, int expiresAt,
+	const(ubyte)[] encryptedMessage) @safe
+{
+	auto w = TlWriter();
+	w.putConstructor(authBindTempAuthKeyId);
+	w.putLong(cast(ulong) permAuthKeyId);
+	w.putLong(nonce);
+	w.putInt(expiresAt);
+	w.putBytes(encryptedMessage);
 	return w.data;
 }
 

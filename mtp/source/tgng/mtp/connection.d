@@ -4,12 +4,14 @@
 /// messages and update delivery. `invoke` remains a convenience wrapper.
 module tgng.mtp.connection;
 
-import tgng.mtp.container: PlainMessage, authKeyIdOf, decryptMessage, encryptMessage;
+import tgng.mtp.api: encodeAuthBindTempAuthKey;
+import tgng.mtp.container: PlainMessage, authKeyIdOf, decryptMessage, encryptMessage,
+	encryptMessageV1;
 import tgng.mtp.dh: DhTransport;
 import tgng.mtp.dispatch: dispatch;
 import tgng.mtp.rpc: IncomingFilter, RpcError, RpcQueue, encodeMsgsAck,
 	parseRpcError, parseRpcResult, isRpcResult, isRpcError;
-import tgng.mtp.service: ContainerMessage, encodeMsgContainer,
+import tgng.mtp.service: ContainerMessage, encodeBindAuthKeyInner, encodeMsgContainer,
 	encodePingDelayDisconnect, gzipPackedId, gzipPayload, msgsAckId;
 import tgng.mtp.session: Session, unixNow;
 import tgng.mtp.state: SessionState;
@@ -119,11 +121,27 @@ final class MtpConnection
 
 	@property Session session() const @safe pure nothrow { return _queue.session; }
 
+	/// Sends `auth.bindTempAuthKey` with `bind_auth_key_inner` encrypted under
+	/// the permanent key (MTProto 1.0); returns its msg_id for `waitFor`.
+	long bindAuthKey(const(ubyte)[] permAuthKey, long permAuthKeyId,
+		ulong nonce, int expiresAt) @safe
+	{
+		immutable id = _queue.session.counter.nextMsgId();
+		PlainMessage inner;
+		inner.sessionId = _queue.session.sessionId;
+		inner.messageId = id;
+		inner.seqNo = 0;
+		inner.body = encodeBindAuthKeyInner(nonce, _authKeyId, permAuthKeyId,
+			_queue.session.sessionId, expiresAt);
+		auto encrypted = encryptMessageV1(inner, permAuthKey, permAuthKeyId, true);
+		return send(encodeAuthBindTempAuthKey(permAuthKeyId, nonce, expiresAt, encrypted), id);
+	}
+
 	/// Enqueues `query` and sends it together with any owed acks, resends or keepalive.
-	long send(const(ubyte)[] query) @safe
+	long send(const(ubyte)[] query, long messageId = 0) @safe
 	{
 		enforce!ConnectionException(!_closed, "connection is closed");
-		auto msg = _queue.push(query);
+		auto msg = _queue.push(query, true, messageId);
 		_flush(msg, true);
 		return msg.messageId;
 	}
@@ -345,6 +363,38 @@ final class MtpConnection
 		else if (out_.length > 1)
 			_sendPlain(_makeContainer(out_));
 	}
+}
+
+@safe unittest // bindAuthKey sends auth.bindTempAuthKey with the inner key encrypted
+{
+	import tgng.mtp.api: authBindTempAuthKeyId;
+	import tgng.mtp.rtest: ScriptedTransport;
+	import tgng.mtp.service: bindAuthKeyInnerId, isMsgContainer, parseMsgContainer;
+	import tgng.mtp.tl: TlReader;
+
+	auto perm = new ubyte[256];
+	foreach (i; 0 .. perm.length)
+		perm[i] = cast(ubyte) (i + 13);
+	auto temp = new ubyte[256];
+	foreach (i; 0 .. temp.length)
+		temp[i] = cast(ubyte) (i + 29);
+	auto t = new ScriptedTransport(temp);
+	auto conn = new MtpConnection(t, temp, t.authKeyId, cast(ubyte[8]) [0, 0, 0, 0, 0, 0, 0, 0], 0);
+	immutable id = conn.bindAuthKey(perm, authKeyIdOf(perm), 0x1122334455667788UL, 3600);
+	enforce(id != 0, "bind request has a message id");
+	auto sent = t.sentMessages();
+	enforce(sent.length == 1, "one outgoing message");
+	const(ubyte)[] body = sent[0].body;
+	if (isMsgContainer(body))
+		body = parseMsgContainer(body)[0].body;
+	auto r = TlReader(body);
+	enforce(r.readConstructor() == authBindTempAuthKeyId, "auth.bindTempAuthKey");
+	enforce(r.readLong() == authKeyIdOf(perm), "perm_auth_key_id");
+	enforce(r.readLong() == 0x1122334455667788UL, "nonce");
+	enforce(r.readInt() == 3600, "expires_at");
+	auto encrypted = r.readBytes();
+	enforce(encrypted.length >= 24 + 40 && (encrypted.length - 24) % 16 == 0,
+		"encrypted bind_auth_key_inner");
 }
 
 @safe unittest // destroy_auth_key_ok closes the session

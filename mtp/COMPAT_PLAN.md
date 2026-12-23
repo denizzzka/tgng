@@ -99,19 +99,19 @@
 
 ## Этап 4. Ключи и состояние сессии (приоритет 3)
 
-- [ ] `SessionState` (`dcId`, `authKey`, `authKeyId`, `serverSalt`, `timeOffset`, `userId`,
-  версия формата) с `serialize`/`deserialize` и контролем целостности, без файлового I/O
-  в библиотеке (корневой `PLAN.md` §6). Клиент сам шифрует сериализованные байты,
-  записывает под своим путём с правами `0600` и передаёт путь снаружи.
-- [ ] `destroy_auth_key`, `get_future_salts`, несколько ключей на DC, пометка ключей на удаление.
-- [ ] Временные ключи: `p_q_inner_data_temp_dc`, `bind_auth_key_inner`, `mtproto_dc_key_binder`.
-- [ ] CDN-ключи и CDN-загрузка (если клиенту нужна загрузка файлов через CDN).
-- [ ] Добавить полный набор публичных RSA-ключей эталона с выбором по фингерпринту из
-  `resPQ`. Сейчас в `rsa.d:210-214` два ключа: `mainPem` (`0xd09d1d85de64fd85`)
-  принят production DC, `testPem` (`0xb25898df208d2603`) принят тестовому DC 10001;
-  подписи в коде соответствуют реальному использованию (проверено живым прогоном).
-- [ ] Тесты: round-trip `SessionState`, отказ на битой/несовместимой версии,
-  ветки `destroy_auth_key` и `bind_auth_key_inner`.
+- [x] `state.d`: `SessionState` (`dcId`, `authKey`, `authKeyId`, `serverSalt`, `timeOffset`,
+  `userId`, версия и SHA-256 целостность), `serialize`/`deserialize` без файлового I/O.
+  `MtpConnection.exportState` и конструктор из состояния; клиент сам шифрует байты
+  и пишет файл с правами `0600` (корневой `PLAN.md` §6).
+- [x] `destroy_auth_key`, `get_future_salts`, разбор `future_salts` и ответов
+  `destroy_auth_key_ok/none/fail`; при подтверждении удаления ключ очищается, сессия закрывается.
+- [x] Временные ключи: `p_q_inner_data_temp_dc`, `auth.bindTempAuthKey` с
+  `bind_auth_key_inner`, зашифрованным постоянным ключом по MTProto 1.0
+  (`encryptMessageV1`, SHA-1 msg_key и KDF1); `performHandshake` принимает
+  `expiresIn` и набор RSA-ключей с выбором по фингерпринту из `resPQ`.
+- [ ] Не входит в первую версию: CDN-ключи и CDN-загрузка (нужны только для файлов через CDN).
+- [x] Тесты: 21 модуль проходит; живой прогон `probe` с `MTP_TEMP_KEY=1` подтвердил
+  временный ключ (`expiresIn=3600`) и успешный `auth.bindTempAuthKey`.
 
 ## Этап 5. API-слой и обновления для своего клиента (приоритет 3)
 

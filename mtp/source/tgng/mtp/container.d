@@ -102,6 +102,46 @@ ubyte[] encryptMessage(ref const PlainMessage msg, const(ubyte)[] authKey, long 
 	return result.data;
 }
 
+/// Builds an MTProto 1.0 encrypted message (SHA-1 msg_key and KDF1).
+/// Used for `bind_auth_key_inner` inside `auth.bindTempAuthKey`.
+ubyte[] encryptMessageV1(ref const PlainMessage msg, const(ubyte)[] authKey, long authKeyId,
+	bool clientToServer = true) @safe
+{
+	enforce!ContainerException(authKey.length == 256, "auth_key must be 256 bytes");
+
+	auto plain = serializePlain(msg);
+	ubyte[20] digest = sha1(plain);
+	ubyte[16] msgKey = digest[4 .. 20];
+
+	immutable size_t x = clientToServer ? 0 : 8;
+	auto sha1a = sha1(msgKey[] ~ authKey[x .. x + 32]);
+	auto sha1b = sha1(authKey[32 + x .. 48 + x] ~ msgKey[] ~ authKey[48 + x .. 64 + x]);
+	auto sha1c = sha1(authKey[64 + x .. 96 + x] ~ msgKey[]);
+	auto sha1d = sha1(msgKey[] ~ authKey[96 + x .. 128 + x]);
+	ubyte[32] aesKey;
+	aesKey[0 .. 8] = sha1a[0 .. 8];
+	aesKey[8 .. 20] = sha1b[8 .. 20];
+	aesKey[20 .. 32] = sha1c[4 .. 16];
+	ubyte[32] aesIv;
+	aesIv[0 .. 12] = sha1a[8 .. 20];
+	aesIv[12 .. 20] = sha1b[0 .. 8];
+	aesIv[20 .. 24] = sha1c[16 .. 20];
+	aesIv[24 .. 32] = sha1d[0 .. 8];
+
+	auto data = plain.dup;
+	auto padding = (16 - data.length % 16) % 16;
+	auto extra = new ubyte[padding];
+	randomBytes(extra);
+	data ~= extra;
+	aesIgeEncrypt(data, aesKey[], aesIv[]);
+
+	auto result = appender!(ubyte[])();
+	result.put(nativeToLittleEndian(authKeyId)[]);
+	result.put(msgKey[]);
+	result.put(data);
+	return result.data;
+}
+
 /// Decodes an MTProto 2.0 message, checking the message key.
 PlainMessage decryptMessage(const(ubyte)[] packet, const(ubyte)[] authKey,
 	bool clientToServer = false) @safe

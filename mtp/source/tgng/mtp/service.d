@@ -31,6 +31,7 @@ enum uint destroyAuthKeyFailId = 0xea109b13;
 enum uint getFutureSaltsId = 0xb921bd04;
 enum uint futureSaltsId = 0xae500895;
 enum uint futureSaltId = 0x0949d9dc;
+enum uint bindAuthKeyInnerId = 0x75a3f765;
 
 /// Inflates a gzip or zlib stream; `winbits` 47 auto-detects the header.
 private ubyte[] _gunzip(const(ubyte)[] data) @trusted
@@ -231,6 +232,21 @@ Pong parsePong(const(ubyte)[] body) @safe
 	return v;
 }
 
+/// `bind_auth_key_inner#75a3f765 nonce:long temp_auth_key_id:long
+/// perm_auth_key_id:long temp_session_id:long expires_at:int = BindAuthKeyInner`.
+ubyte[] encodeBindAuthKeyInner(ulong nonce, long tempAuthKeyId,
+	long permAuthKeyId, long tempSessionId, int expiresAt) @safe
+{
+	auto buf = new ubyte[4 + 8 + 8 + 8 + 8 + 4];
+	buf[0 .. 4] = nativeToLittleEndian(bindAuthKeyInnerId)[];
+	buf[4 .. 12] = nativeToLittleEndian(nonce)[];
+	buf[12 .. 20] = nativeToLittleEndian(tempAuthKeyId)[];
+	buf[20 .. 28] = nativeToLittleEndian(permAuthKeyId)[];
+	buf[28 .. 36] = nativeToLittleEndian(tempSessionId)[];
+	buf[36 .. 40] = nativeToLittleEndian(expiresAt)[];
+	return buf;
+}
+
 /// `destroy_auth_key#d1435160 = DestroyAuthKeyRes`.
 ubyte[] encodeDestroyAuthKey() @safe
 {
@@ -309,6 +325,18 @@ ubyte[] encodePong(long messageId, long pingId) @safe
 	enforce(g.length == 8 && littleEndianToNative!uint(g[0 .. 4]) == getFutureSaltsId,
 		"get_future_salts id");
 	enforce(g[4] == 4, "get_future_salts num");
+}
+
+@safe unittest // bind_auth_key_inner layout
+{
+	auto body = encodeBindAuthKeyInner(0x1122334455667788UL, 1, 2, 3, 3600);
+	enforce(body.length == 40, "bind_auth_key_inner size");
+	enforce(littleEndianToNative!uint(body[0 .. 4]) == bindAuthKeyInnerId, "constructor");
+	enforce(littleEndianToNative!long(body[4 .. 12]) == 0x1122334455667788L, "nonce");
+	enforce(littleEndianToNative!long(body[12 .. 20]) == 1, "temp_auth_key_id");
+	enforce(littleEndianToNative!long(body[20 .. 28]) == 2, "perm_auth_key_id");
+	enforce(littleEndianToNative!long(body[28 .. 36]) == 3, "temp_session_id");
+	enforce(littleEndianToNative!int(body[36 .. 40]) == 3600, "expires_at");
 }
 
 @safe unittest // future_salts parsing with a bare vector of future_salt

@@ -178,6 +178,7 @@ struct TlWriter
 enum uint reqPqMultiId = 0xBE7E8EF1;
 enum uint resPQId = 0x05162463;
 enum uint pQInnerDataDcId = 0xA9F55F95;
+enum uint pQInnerDataTempDcId = 0x56FDDF88;
 enum uint reqDhParamsId = 0xD712E4BE;
 enum uint serverDhParamsOkId = 0xD0E8075C;
 enum uint serverDhParamsFailId = 0xF2ECE23D;
@@ -239,6 +240,24 @@ ubyte[] encodePQInnerDataDc(const(ubyte)[] pq, const(ubyte)[] p, const(ubyte)[] 
 	w.putInt128(serverNonce);
 	w.buf.put(newNonce[]);
 	w.putInt(dc);
+	return w.data;
+}
+
+/// `p_q_inner_data_temp_dc#56fddf88 ... dc:int expires_in:int = P_Q_inner_data`
+ubyte[] encodePQInnerDataTempDc(const(ubyte)[] pq, const(ubyte)[] p, const(ubyte)[] q,
+	const ubyte[16] nonce, const ubyte[16] serverNonce, const ubyte[32] newNonce,
+	int dc, int expiresIn) @safe
+{
+	TlWriter w;
+	w.putConstructor(pQInnerDataTempDcId);
+	w.putBytes(pq);
+	w.putBytes(p);
+	w.putBytes(q);
+	w.putInt128(nonce);
+	w.putInt128(serverNonce);
+	w.buf.put(newNonce[]);
+	w.putInt(dc);
+	w.putInt(expiresIn);
 	return w.data;
 }
 
@@ -441,4 +460,23 @@ DhGenResult decodeDhGen(const(ubyte)[] data) @safe
 	auto gen = decodeDhGen(w2.data());
 	enforce(gen.id == dhGenOkId, "dh_gen_ok id");
 	enforce(gen.newNonceHash == hash, "dh_gen hash");
+}
+
+@safe unittest // temporary key inner data fits the RSA_PAD limit
+{
+	import std.bitmanip: littleEndianToNative;
+
+	ubyte[16] nonce = 1;
+	ubyte[16] serverNonce = 2;
+	ubyte[32] newNonce = 3;
+	auto body = encodePQInnerDataTempDc(cast(const(ubyte)[]) "\x08\x17\xdd",
+		cast(const(ubyte)[]) "\x02\xc7", cast(const(ubyte)[]) "\x04\x63",
+		nonce, serverNonce, newNonce, 2, 3600);
+	enforce(littleEndianToNative!uint(body[0 .. 4]) == pQInnerDataTempDcId,
+		"temp inner constructor");
+	enforce(body.length <= 144, "RSA_PAD accepts temp inner data");
+	ubyte[4] dcBytes = body[$ - 8 .. $ - 4];
+	ubyte[4] expBytes = body[$ - 4 .. $];
+	enforce(littleEndianToNative!int(dcBytes) == 2, "dc field");
+	enforce(littleEndianToNative!int(expBytes) == 3600, "expires_in field");
 }

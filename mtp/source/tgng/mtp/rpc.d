@@ -240,12 +240,12 @@ struct RpcQueue
 	long[] pendingAcks;
 
 	/// Registers a request and returns its outgoing plain message.
-	PlainMessage push(const(ubyte)[] body, bool contentRelated = true) @safe
+	PlainMessage push(const(ubyte)[] body, bool contentRelated = true, long messageId = 0) @safe
 	{
 		PlainMessage msg;
 		msg.salt = session.salt;
 		msg.sessionId = session.sessionId;
-		msg.messageId = session.counter.nextMsgId();
+		msg.messageId = messageId != 0 ? messageId : session.counter.nextMsgId();
 		msg.seqNo = session.counter.nextSeqNo(contentRelated);
 		msg.body = body.dup;
 
