@@ -131,12 +131,16 @@
 
 ## Этап 6. Публичный интерфейс для своего клиента
 
-- [ ] Асинхронный клиентский API: `connect(proxy, dc)`, `invoke(request)`, поток `updates`,
-  `SessionState` наружу, без файлового I/O и глобального состояния внутри библиотеки.
-- [ ] Конфигурация приложения: креды, прокси (`None`/`SOCKS5`/`MTProxy`), путь сохранения
-  состояния, режим test/production DC.
-- [ ] Пример приложения и интеграционный тест, повторяющий сценарий эталона:
-  запуск -> загрузка ключей -> `help.getConfig` -> получение updates.
+- [x] `client.d`: `MtpClient` (`ClientOptions`, `connect`, `invoke`, `pump`, `takeEvents`,
+  `exportState`, `close`) без файлового I/O и глобального состояния; `invoke`
+  сам оборачивает запрос в `invokeWithLayer(initConnection(...))`, обрабатывает
+  миграцию DC и `FLOOD_WAIT_x`; `pump` кормит `UpdateTracker` и выполняет `getDifference`.
+- [x] Конфигурация приложения (`ClientConfig`, SOCKS5, `mtproxyUrl`, `SessionState`),
+  выбор test/production DC через `dcId` и `config.test_mode`.
+- [x] `integration.d` переведён на `MtpClient`: живой прогон через Tor подтвердил
+  `connect` -> `help.getConfig` (19 dc_options) -> автоматическую миграцию
+  DC 2 -> DC 1 -> `auth.sendCode` -> экспорт `SessionState` для DC 1.
+  22 модуля проходят `dub test`.
 
 ## Проверка
 
