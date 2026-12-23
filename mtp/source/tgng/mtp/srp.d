@@ -150,9 +150,9 @@ private ubyte[32] _passwordHash(string password, const(ubyte)[] salt1,
 	const(ubyte)[] salt2) @trusted
 {
 	auto ph1 = _sh(_sh(cast(const(ubyte)[]) password, salt1)[], salt2);
-	ubyte[32] derived = void;
+	ubyte[64] derived = void;
 	enforce!CryptoException(PKCS5_PBKDF2_HMAC(cast(const(char)*) ph1.ptr, 32,
-		salt1.ptr, cast(int) salt1.length, 100000, EVP_sha512(), 32,
+		salt1.ptr, cast(int) salt1.length, 100000, EVP_sha512(), 64,
 		derived.ptr) == 1, "PBKDF2-HMAC-SHA512 failed");
 	return _sh(derived[], salt2);
 }

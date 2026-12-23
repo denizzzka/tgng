@@ -374,7 +374,6 @@ void validateDhParams(const(ubyte)[] dhPrime, int g, const(ubyte)[] gA) @safe
 	validatePrime(p, g);
 
 	enforce!DhException(gA.length == 256, "g_a: must be 2048 bits");
-	enforce!DhException(gA[0] != 0, "g_a: leading zero byte");
 
 	// g_a in [2^1984, p - 2^1984]
 	ubyte[248] lower;

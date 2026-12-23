@@ -26,6 +26,7 @@ import tgng.mtp.framing: FramingKind;
 import core.time: Duration, seconds;
 import std.bitmanip: littleEndianToNative;
 import std.exception: enforce;
+import std.process: environment;
 import vibe.core.stream: blocking;
 
 /// Options supplied by the application when creating `MtpClient`.
@@ -163,6 +164,17 @@ final class MtpClient
 	{
 		enforce!ClientException(connected, "MtpClient is not connected");
 		auto info = parseAccountPassword(invoke(encodeAccountGetPassword()));
+		if (environment.get("TG_DEBUG_SRP").length > 0)
+		{
+			import std.digest: toHexString;
+			import tgng.mtp.crypto: sha256;
+			import std.stdio: stderr;
+			stderr.writeln("SRP g=", info.algo.g, " srp_id=", info.srpId,
+				" salt1=", toHexString(sha256(info.algo.salt1)[])[0 .. 16],
+				" salt2=", toHexString(sha256(info.algo.salt2)[])[0 .. 16],
+				" B=", toHexString(sha256(info.srpB)[])[0 .. 16],
+				" p=", toHexString(sha256(info.algo.p)[])[0 .. 16]);
+		}
 		enforce!ClientException(info.srpB.length > 0, "2FA password is not set");
 		return invoke(computeCheckPassword(cloudPassword, info));
 	}

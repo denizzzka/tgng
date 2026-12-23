@@ -1,7 +1,7 @@
 /// Live integration test of the MtpClient facade over SOCKS5. Skipped without credentials.
 module integration;
 
-import tgng.mtp.api: decodeAuthSentCode, encodeAuthSendCode, encodeAuthSignIn,
+import tgng.mtp.api: SentCode, decodeAuthSentCode, encodeAuthSendCode, encodeAuthSignIn,
 	encodeUsersGetUsersSelf, decodeFirstUser;
 import tgng.mtp.client: ClientOptions, MtpClient;
 import tgng.mtp.crypto: AesCtr, hmacSha256, randomBytes, sha256;
@@ -72,6 +72,33 @@ void main()
     auto client = new MtpClient(opts);
     client.connect();
     writeln("connected to DC ", client.activeDc);
+    auto dumpPassword = environment.get("TG_DUMP_PASSWORD");
+    if (dumpPassword.length > 0)
+    {
+        import tgng.mtp.api: encodeAccountGetPassword;
+        auto raw = client.invoke(encodeAccountGetPassword());
+        write(dumpPassword, raw);
+        import tgng.mtp.srp: parseAccountPassword;
+        import tgng.mtp.crypto: sha256;
+        import std.digest: toHexString;
+        auto info = parseAccountPassword(raw);
+        stderr.writeln("D g=", info.algo.g, " srp_id=", info.srpId,
+            " salt1=", toHexString(sha256(info.algo.salt1)[])[0 .. 16],
+            " salt2=", toHexString(sha256(info.algo.salt2)[])[0 .. 16],
+            " B=", toHexString(sha256(info.srpB)[])[0 .. 16],
+            " p=", toHexString(sha256(info.algo.p)[])[0 .. 16]);
+        auto pwdText = environment.get("TG_PASSWORD");
+        if (pwdText.length > 0)
+        {
+            import tgng.mtp.srp: computeCheckPassword;
+            auto check = computeCheckPassword(pwdText, info);
+            stderr.writeln("D A=", toHexString(sha256(check[20 .. 276])[])[0 .. 16],
+                " M1=", toHexString(check[280 .. 312])[0 .. 16],
+                " len=", check.length);
+        }
+        writeln("account.password dumped: ", raw.length, " bytes");
+        return;
+    }
 
     if (botToken.length > 0)
     {
@@ -84,11 +111,23 @@ void main()
     }
 
     auto code = environment.get("TG_CODE");
-    auto sent = client.invoke(encodeAuthSendCode(phone, opts.config.apiId, opts.config.apiHash));
-    auto sentCode = decodeAuthSentCode(sent);
-    writeln("code sent on DC ", client.activeDc, ", type ", sentCode.typeId,
-        ", hash ", sentCode.phoneCodeHash);
-    stdout.flush();
+    auto sentCode = SentCode.init;
+    auto codeHash = environment.get("TG_CODE_HASH");
+    if (codeHash.length > 0)
+    {
+        sentCode.phoneCodeHash = codeHash;
+        writeln("using phone_code_hash from TG_CODE_HASH on DC ", client.activeDc);
+    }
+    else
+    {
+        auto sent = client.invoke(encodeAuthSendCode(phone, opts.config.apiId, opts.config.apiHash));
+        sentCode = decodeAuthSentCode(sent);
+        writeln("code sent on DC ", client.activeDc, ", type ", sentCode.typeId,
+            ", hash ", sentCode.phoneCodeHash);
+        stdout.flush();
+        if (environment.get("TG_SEND_CODE_ONLY").length > 0)
+            return;
+    }
 
     if (code.length == 0)
     {
