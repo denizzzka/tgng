@@ -4,7 +4,7 @@
 /// messages and update delivery. `invoke` remains a convenience wrapper.
 module tgng.mtp.connection;
 
-import tgng.mtp.container: PlainMessage, decryptMessage, encryptMessage;
+import tgng.mtp.container: PlainMessage, authKeyIdOf, decryptMessage, encryptMessage;
 import tgng.mtp.dh: DhTransport;
 import tgng.mtp.dispatch: dispatch;
 import tgng.mtp.rpc: IncomingFilter, RpcError, RpcQueue, encodeMsgsAck,
@@ -12,6 +12,7 @@ import tgng.mtp.rpc: IncomingFilter, RpcError, RpcQueue, encodeMsgsAck,
 import tgng.mtp.service: ContainerMessage, encodeMsgContainer,
 	encodePingDelayDisconnect, gzipPackedId, gzipPayload, msgsAckId;
 import tgng.mtp.session: Session, unixNow;
+import tgng.mtp.state: SessionState;
 import tgng.mtp.transport: TimedTransport;
 
 import core.time: Duration, MonoTime, msecs, seconds;
@@ -76,6 +77,33 @@ final class MtpConnection
 		_filter.timeOffset = timeOffset;
 		_lastActivity = MonoTime.currTime;
 		_lastPingAt = _lastActivity;
+	}
+
+	/// Resumes a session from persisted state without running a new DH handshake.
+	this(DhTransport transport, const ref SessionState state) @safe
+	{
+		this(transport, state.authKey[], state.authKeyId, _saltBytes(state.serverSalt),
+			state.timeOffset);
+	}
+
+	private static const(ubyte)[8] _saltBytes(long salt) @safe pure nothrow
+	{
+		ubyte[8] b = nativeToLittleEndian(salt);
+		return b;
+	}
+
+	/// Exports state for the application to encrypt and persist.
+	SessionState exportState(int dcId, long userId = 0) const @safe
+	{
+		SessionState s;
+		s.dcId = dcId;
+		s.authKey[] = _authKey[];
+		s.authKeyId = _authKeyId;
+		ubyte[8] salt = nativeToLittleEndian(_queue.session.salt);
+		s.serverSalt = littleEndianToNative!long(salt);
+		s.timeOffset = _queue.session.counter.timeOffset;
+		s.userId = userId;
+		return s;
 	}
 
 	@property bool closed() const @safe pure nothrow { return _closed; }
@@ -312,6 +340,27 @@ final class MtpConnection
 		else if (out_.length > 1)
 			_sendPlain(_makeContainer(out_));
 	}
+}
+
+@safe unittest // exported state resumes a session without a DH handshake
+{
+	import tgng.mtp.rtest: FakeRpcTransport;
+	import tgng.mtp.state: SessionState;
+	import tgng.mtp.api: encodeAuthImportBotAuthorization, isAuthAuthorization;
+
+	auto key = new ubyte[256];
+	foreach (i; 0 .. key.length)
+		key[i] = cast(ubyte) (i + 5);
+	ubyte[8] salt = [1, 2, 3, 4, 5, 6, 7, 8];
+	auto conn = new MtpConnection(new FakeRpcTransport(key), key,
+		authKeyIdOf(key), salt, -4);
+	auto saved = SessionState.deserialize(conn.exportState(2, 42).serialize());
+	enforce(saved.dcId == 2 && saved.userId == 42 && saved.timeOffset == -4,
+		"state fields are exported");
+
+	auto resumed = new MtpConnection(new FakeRpcTransport(key), saved);
+	auto auth = resumed.invoke(encodeAuthImportBotAuthorization(1, "valid", "hash"));
+	enforce(isAuthAuthorization(auth), "resumed session works");
 }
 
 @safe unittest // acks are sent back for the server message that carried the answer
