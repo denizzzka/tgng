@@ -45,6 +45,9 @@ enum uint authCheckPasswordId = 0xD18B4D16;
 enum uint inputCheckPasswordSrpId = 0xD27FF082;
 enum uint authExportLoginTokenId = 0xB7E085FE;
 enum uint authImportLoginTokenId = 0x95AC5CE4;
+enum uint loginTokenId = 0x629F1980;
+enum uint loginTokenMigrateToId = 0x68E9916;
+enum uint loginTokenSuccessId = 0x390D5C5E;
 enum uint initConnectionId = 0xC1CD5EA9;
 enum uint inputClientProxyId = 0x75588B3F;
 enum uint invokeWithLayerId = 0xDA9B0D0D;
@@ -152,6 +155,41 @@ ubyte[] encodeAuthImportLoginToken(const(ubyte)[] token) @safe
 	w.putConstructor(authImportLoginTokenId);
 	w.putBytes(token);
 	return w.data;
+}
+
+/// Result of `auth.exportLoginToken` / `auth.importLoginToken`.
+struct LoginTokenResult
+{
+	enum Kind { token, migrateTo, success }
+	Kind kind;
+	int expires;
+	ubyte[] token;
+	int dcId;
+}
+
+/// Decodes `auth.LoginToken` variants.
+LoginTokenResult decodeLoginToken(const(ubyte)[] body) @safe
+{
+	auto r = TlReader(body);
+	LoginTokenResult v;
+	switch (r.readConstructor())
+	{
+	case loginTokenId:
+		v.kind = LoginTokenResult.Kind.token;
+		v.expires = r.readInt();
+		v.token = r.readBytes().dup;
+		return v;
+	case loginTokenMigrateToId:
+		v.kind = LoginTokenResult.Kind.migrateTo;
+		v.dcId = r.readInt();
+		v.token = r.readBytes().dup;
+		return v;
+	case loginTokenSuccessId:
+		v.kind = LoginTokenResult.Kind.success;
+		return v;
+	default:
+		throw new TlException("TL: not an auth.LoginToken");
+	}
 }
 
 /// `auth.bindTempAuthKey#cdd42a05 perm_auth_key_id:long nonce:long
@@ -813,6 +851,30 @@ bool isAuthAuthorization(const(ubyte)[] body) @safe pure nothrow
 	cfg.proxy = ClientProxy("127.0.0.1", 9050);
 	auto body = encodeInitConnection(cfg, encodeHelpGetConfig());
 	enforce(body[4 .. 8].uintAt == 1, "only proxy flag is set");
+}
+
+@safe unittest // auth.LoginToken variants decode
+{
+	auto w = TlWriter();
+	w.putConstructor(loginTokenId);
+	w.putInt(30);
+	w.putBytes(cast(const(ubyte)[]) "tok");
+	auto r = decodeLoginToken(w.data);
+	enforce(r.kind == LoginTokenResult.Kind.token && r.expires == 30
+		&& _asString(r.token) == "tok", "loginToken");
+
+	auto w2 = TlWriter();
+	w2.putConstructor(loginTokenMigrateToId);
+	w2.putInt(4);
+	w2.putBytes(cast(const(ubyte)[]) "mig");
+	auto r2 = decodeLoginToken(w2.data);
+	enforce(r2.kind == LoginTokenResult.Kind.migrateTo && r2.dcId == 4
+		&& _asString(r2.token) == "mig", "loginTokenMigrateTo");
+
+	auto w3 = TlWriter();
+	w3.putConstructor(loginTokenSuccessId);
+	enforce(decodeLoginToken(w3.data).kind == LoginTokenResult.Kind.success,
+		"loginTokenSuccess");
 }
 
 @safe unittest // 2FA and QR login encoders

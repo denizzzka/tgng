@@ -197,7 +197,8 @@ struct MessageIdDuplicateChecker(size_t maxSize = 1000)
 		}
 		if (saved[lo] == msgId)
 			return false;
-		saved[lo + 1 .. end + 1] = saved[lo .. end];
+		foreach_reverse (i; lo .. end)
+			saved[i + 1] = saved[i];
 		saved[lo] = msgId;
 		++end;
 		return true;

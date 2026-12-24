@@ -5,10 +5,12 @@
 /// and store the state exported by `exportState`.
 module tgng.mtp.client;
 
-import tgng.mtp.api: ClientConfig, ExportedAuthorization, UpdatesState,
-	decodeUpdatesState, encodeAccountGetPassword, encodeAuthImportAuthorization,
-	encodeAuthImportBotAuthorization, encodeHelpGetConfig, encodeInitConnection,
-	encodeInvokeWithLayer, encodeUpdatesGetState, invokeWithLayerId, mtprotoLayer;
+import tgng.mtp.api: ClientConfig, ExportedAuthorization, LoginTokenResult,
+	UpdatesState, decodeLoginToken, decodeUpdatesState, encodeAccountGetPassword,
+	encodeAuthExportLoginToken, encodeAuthImportAuthorization,
+	encodeAuthImportBotAuthorization, encodeAuthImportLoginToken, encodeHelpGetConfig,
+	encodeInitConnection, encodeInvokeWithLayer, encodeUpdatesGetState,
+	invokeWithLayerId, mtprotoLayer;
 import tgng.mtp.connection: ConnectionException, DcMigrationException, MtpConnection;
 import tgng.mtp.dcoptions: DcOption, parseConfig, selectDcOption;
 import tgng.mtp.dh: performHandshake;
@@ -23,7 +25,9 @@ import tgng.mtp.updates: UpdateTracker;
 import tgng.mtp.obfuscated: ObfuscatedTransport;
 import tgng.mtp.framing: FramingKind;
 
-import core.time: Duration, seconds;
+import core.time: Duration, minutes, seconds, MonoTime;
+import core.thread: Thread;
+import std.base64: Base64URL;
 import std.bitmanip: littleEndianToNative;
 import std.exception: enforce;
 import std.process: environment;
@@ -177,6 +181,55 @@ final class MtpClient
 		}
 		enforce!ClientException(info.srpB.length > 0, "2FA password is not set");
 		return invoke(computeCheckPassword(cloudPassword, info));
+	}
+
+	/// Requests a login token for QR login (`auth.exportLoginToken`).
+	LoginTokenResult requestLoginToken() @blocking
+	{
+		enforce!ClientException(connected, "MtpClient is not connected");
+		return decodeLoginToken(invoke(encodeAuthExportLoginToken(
+			_options.config.apiId, _options.config.apiHash)));
+	}
+
+	/// Imports a login token on the DC from `loginTokenMigrateTo`.
+	LoginTokenResult importLoginToken(const(ubyte)[] token) @blocking
+	{
+		enforce!ClientException(connected, "MtpClient is not connected");
+		return decodeLoginToken(invoke(encodeAuthImportLoginToken(token)));
+	}
+
+	/// Polls QR login until accepted; `onQr` receives the `tg://login?token=...` URL
+	/// each time a new token is issued (about every 30 seconds).
+	void waitForLoginToken(void delegate(string) onQr, Duration timeout = 10.minutes) @blocking
+	{
+		auto deadline = MonoTime.currTime + timeout;
+		const(ubyte)[] lastToken;
+		while (MonoTime.currTime < deadline)
+		{
+			enforce!ClientException(connected, "MtpClient is not connected");
+			auto res = requestLoginToken();
+			final switch (res.kind)
+			{
+			case LoginTokenResult.Kind.token:
+				if (onQr !is null && res.token != lastToken)
+				{
+					lastToken = res.token.dup;
+					onQr(("tg://login?token=" ~ Base64URL.encode(res.token)).idup);
+				}
+				Thread.sleep(2.seconds);
+				break;
+			case LoginTokenResult.Kind.migrateTo:
+				ExportedAuthorization emptyAuth;
+				_switchDc(res.dcId, emptyAuth);
+				auto imported = importLoginToken(res.token);
+				enforce!ClientException(imported.kind == LoginTokenResult.Kind.success,
+					"login token import did not succeed");
+				return;
+			case LoginTokenResult.Kind.success:
+				return;
+			}
+		}
+		throw new ClientException("QR login timed out");
 	}
 
 	/// Initializes the update tracker with `updates.getState` (call after login).

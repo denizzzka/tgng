@@ -10,7 +10,7 @@ import tgng.mtp.state: SessionState, serializedSessionStateSize;
 import core.sys.posix.sys.stat: chmod;
 import std.conv: octal, to;
 import std.file: exists, read, readText, write;
-import std.process: environment;
+import std.process: environment, execute;
 import std.stdio: readln, stderr, stdout, writeln;
 import std.string: indexOf, lastIndexOf, splitLines, strip, toStringz;
 
@@ -97,6 +97,48 @@ void main()
                 " len=", check.length);
         }
         writeln("account.password dumped: ", raw.length, " bytes");
+        return;
+    }
+
+    if (environment.get("TG_FINISH_2FA").length > 0)
+    {
+        client.checkPassword(environment.get("TG_PASSWORD"));
+        client.syncUpdates();
+        auto me = decodeFirstUser(client.invoke(encodeUsersGetUsersSelf()));
+        saveState(stateFile, stateKey, client.exportState(me.id));
+        writeln("signed in as ", me.username, " (id ", me.id, ") on DC ", client.activeDc);
+        return;
+    }
+
+    if (environment.get("TG_QR_LOGIN").length > 0)
+    {
+        client.waitForLoginToken(delegate(string url) {
+            import std.file: write;
+            write("/var/tmp/opencode/tgng-qr.txt", url);
+            auto r = execute(["qrencode", "-o", "/var/tmp/opencode/tgng-qr.png", url]);
+            writeln(r.status == 0
+                ? "QR PNG: /var/tmp/opencode/tgng-qr.png"
+                : "qrencode failed; URL written to /var/tmp/opencode/tgng-qr.txt");
+            stdout.flush();
+        });
+        try
+            client.syncUpdates();
+        catch (Exception e)
+        {
+            if (e.msg != "SESSION_PASSWORD_NEEDED")
+                throw e;
+            auto cloudPassword = environment.get("TG_PASSWORD");
+            if (cloudPassword.length == 0)
+            {
+                writeln("2FA password needed after QR login");
+                return;
+            }
+            client.checkPassword(cloudPassword);
+            client.syncUpdates();
+        }
+        auto me = decodeFirstUser(client.invoke(encodeUsersGetUsersSelf()));
+        saveState(stateFile, stateKey, client.exportState(me.id));
+        writeln("signed in as ", me.username, " (id ", me.id, ") on DC ", client.activeDc);
         return;
     }
 
